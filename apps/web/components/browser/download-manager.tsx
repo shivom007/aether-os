@@ -73,7 +73,7 @@ export function DownloadManager() {
             // Fallback to memory blob if user denied or API failed
           }
         }
-        const fetchAndDecrypt = async (chunkIndex: number) => {
+        const fetchChunkNetwork = async (chunkIndex: number) => {
           const chunkShards = chunksMap.get(chunkIndex)
           if (!chunkShards || chunkShards.length === 0) throw new Error(`Chunk ${chunkIndex} missing from DB`)
           
@@ -128,6 +128,10 @@ export function DownloadManager() {
             () => {}, dataShards, parityShards
           )
           
+          return { fetchedShards, dataShards, parityShards }
+        }
+
+        const decryptChunkData = async (chunkIndex: number, fetchedShards: any, dataShards: number, parityShards: number) => {
           const isLastChunk = chunkIndex === totalChunks - 1
           const isVideo = nextTask.inode.mime_type?.startsWith("video/")
           const dynamicChunkSize = isVideo ? (5 * 1024 * 1024) : Math.max(1, nextTask.inode.size_bytes)
@@ -147,7 +151,7 @@ export function DownloadManager() {
           
           let reconstructed: Uint8Array
           if (dataShards === 1 && parityShards === 0) {
-            const firstShardData = Object.values(fetchedShards)[0]
+            const firstShardData = Object.values(fetchedShards)[0] as ArrayBuffer
             if (!firstShardData) throw new Error("Missing single shard data")
             reconstructed = new Uint8Array(firstShardData).slice(0, originalSize)
           } else {
@@ -171,16 +175,21 @@ export function DownloadManager() {
           return plaintext
         }
 
-        // The Pipeline Loop
-        let prefetchPromise = totalChunks > 0 ? fetchAndDecrypt(0) : Promise.resolve(new Uint8Array(0))
+        // The True Pipeline Loop: Network and CPU run completely concurrently
+        let nextNetworkPromise = totalChunks > 0 ? fetchChunkNetwork(0) : Promise.resolve(null)
         
         for (let i = 0; i < totalChunks; i++) {
-          const plaintext = await prefetchPromise;
+          // 1. Wait for network download of Chunk i
+          const networkResult = await nextNetworkPromise;
+          if (!networkResult) break;
           
-          // Kick off the NEXT chunk download immediately while we write this one
+          // 2. AS SOON AS network finishes, kick off network download of Chunk i+1
           if (i + 1 < totalChunks) {
-            prefetchPromise = fetchAndDecrypt(i + 1);
+            nextNetworkPromise = fetchChunkNetwork(i + 1);
           }
+
+          // 3. Now hand Chunk i to the CPU for decryption (blocks the loop, but network i+1 is running in background!)
+          const plaintext = await decryptChunkData(i, networkResult.fetchedShards, networkResult.dataShards, networkResult.parityShards);
 
           if (fileStream) {
             await fileStream.write(plaintext)
