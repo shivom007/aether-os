@@ -48,12 +48,37 @@ export function DownloadManager() {
 
         const totalChunks = chunksMap.size
         const chunkData: Uint8Array[] = []
+        
+        let dynamicChunkSize = nextTask.inode.mime_type?.startsWith("video/") ? (5 * 1024 * 1024) : Math.max(1, nextTask.inode.size_bytes)
+        try {
+          const vol = await api<any>(`/api/volumes/${nextTask.volumeId}`);
+          if (vol && vol.type === "enterprise") {
+             const providers = await api<any[]>('/api/providers');
+             const provider = providers.find(p => String(p.id) === String(vol.targetProviderId));
+             if (provider) {
+               if (provider.provider_type === "gdrive") dynamicChunkSize = 64 * 1024 * 1024;
+               else if (provider.provider_type === "dropbox") dynamicChunkSize = 32 * 1024 * 1024;
+               else if (["s3", "b2", "azure"].includes(provider.provider_type)) dynamicChunkSize = 16 * 1024 * 1024;
+               else dynamicChunkSize = 64 * 1024 * 1024;
+             } else {
+               dynamicChunkSize = 64 * 1024 * 1024;
+             }
+          } else {
+             if (!nextTask.inode.mime_type?.startsWith("video/") && nextTask.inode.size_bytes > 20 * 1024 * 1024) {
+               dynamicChunkSize = 10 * 1024 * 1024;
+             }
+          }
+        } catch (e) {
+             if (!nextTask.inode.mime_type?.startsWith("video/") && nextTask.inode.size_bytes > 20 * 1024 * 1024) {
+               dynamicChunkSize = 10 * 1024 * 1024;
+             }
+        }
 
         let globalTotalShards = 0
         for (let i = 0; i < totalChunks; i++) {
           const chunkShards = chunksMap.get(i)
           if (chunkShards && chunkShards.length > 0) {
-            globalTotalShards += (chunkShards[0].data_shards || DATA_SHARDS)
+            globalTotalShards += chunkShards.length
           }
         }
 
@@ -133,8 +158,6 @@ export function DownloadManager() {
 
         const decryptChunkData = async (chunkIndex: number, fetchedShards: any, dataShards: number, parityShards: number) => {
           const isLastChunk = chunkIndex === totalChunks - 1
-          const isVideo = nextTask.inode.mime_type?.startsWith("video/")
-          const dynamicChunkSize = isVideo ? (5 * 1024 * 1024) : Math.max(1, nextTask.inode.size_bytes)
           
           let unencryptedSize = dynamicChunkSize
           if (isLastChunk) {
