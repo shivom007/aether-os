@@ -60,19 +60,6 @@ export function DownloadManager() {
         let globalDownloadedBytes = 0
         const globalTotalBytes = nextTask.inode.size_bytes + (totalChunks * DATA_SHARDS * 28)
 
-        // Attempt to get a direct disk stream to avoid RAM crashes on massive files
-        let fileStream: any = null
-        if ('showSaveFilePicker' in window) {
-          try {
-            const handle = await (window as any).showSaveFilePicker({
-              suggestedName: nextTask.inode.name
-            })
-            fileStream = await handle.createWritable()
-          } catch (e: any) {
-            if (e.name === 'AbortError') throw new Error("cancelled")
-            // Fallback to memory blob if user denied or API failed
-          }
-        }
         const fetchChunkNetwork = async (chunkIndex: number) => {
           const chunkShards = chunksMap.get(chunkIndex)
           if (!chunkShards || chunkShards.length === 0) throw new Error(`Chunk ${chunkIndex} missing from DB`)
@@ -198,31 +185,22 @@ export function DownloadManager() {
           // 3. Hand Chunk i to the CPU for decryption (blocks this loop, but background network continues!)
           const plaintext = await decryptChunkData(i, networkResult.fetchedShards, networkResult.dataShards, networkResult.parityShards);
 
-          // 4. Stream sequentially to disk
-          if (fileStream) {
-            await fileStream.write(plaintext)
-            plaintext.fill(0) // Wipe from RAM
-          } else {
-            chunkData.push(plaintext)
-          }
+          // 4. Save to memory buffer
+          chunkData.push(plaintext)
         }
 
-        if (fileStream) {
-          await fileStream.close()
-        } else {
-          // Memory fallback
-          const mime = nextTask.inode.mime_type || "application/octet-stream"
-          const blob = new Blob(chunkData as any[], { type: mime })
-          chunkData.forEach(c => c.fill(0))
-          const url = URL.createObjectURL(blob)
-          const a = document.createElement("a")
-          a.href = url
-          a.download = nextTask.inode.name
-          document.body.appendChild(a)
-          a.click()
-          document.body.removeChild(a)
-          setTimeout(() => URL.revokeObjectURL(url), 2000)
-        }
+        // Memory fallback
+        const mime = nextTask.inode.mime_type || "application/octet-stream"
+        const blob = new Blob(chunkData as any[], { type: mime })
+        chunkData.forEach(c => c.fill(0))
+        const url = URL.createObjectURL(blob)
+        const a = document.createElement("a")
+        a.href = url
+        a.download = nextTask.inode.name
+        document.body.appendChild(a)
+        a.click()
+        document.body.removeChild(a)
+        setTimeout(() => URL.revokeObjectURL(url), 2000)
 
         toast.success(`${nextTask.inode.name} downloaded`)
         updateTask(nextTask.id, { status: "complete", progress: 100 })
