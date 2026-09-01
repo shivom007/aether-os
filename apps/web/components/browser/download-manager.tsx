@@ -57,7 +57,8 @@ export function DownloadManager() {
           }
         }
 
-        let globalDownloadedShards = 0
+        let globalDownloadedBytes = 0
+        const globalTotalBytes = nextTask.inode.size_bytes + (totalChunks * DATA_SHARDS * 28) // approximate encrypted size
 
         for (let i = 0; i < totalChunks; i++) {
           const chunkShards = chunksMap.get(i)
@@ -71,17 +72,49 @@ export function DownloadManager() {
             async (shardId, signal) => {
               const res = await fetch(`/api/shards/${shardId}`, { signal })
               if (!res.ok) throw new Error("Shard fetch failed")
+              
+              if (res.body) {
+                const reader = res.body.getReader()
+                const chunks: Uint8Array[] = []
+                let receivedLength = 0
+                
+                let lastUpdate = Date.now()
+                while (true) {
+                  const { done, value } = await reader.read()
+                  if (done) break
+                  if (value) {
+                    chunks.push(value)
+                    receivedLength += value.length
+                    globalDownloadedBytes += value.length
+                    
+                    if (Date.now() - lastUpdate > 50) {
+                      lastUpdate = Date.now()
+                      updateTask(nextTask.id, { 
+                        progress: Math.min(99, (globalDownloadedBytes / globalTotalBytes) * 100)
+                      })
+                    }
+                  }
+                }
+                
+                const fullBuffer = new Uint8Array(receivedLength)
+                let position = 0
+                for (const chunk of chunks) {
+                  fullBuffer.set(chunk, position)
+                  position += chunk.length
+                }
+                return fullBuffer
+              }
+              
+              // Fallback for older browsers
               const buffer = await res.arrayBuffer()
+              globalDownloadedBytes += buffer.byteLength
+              updateTask(nextTask.id, { 
+                progress: Math.min(99, (globalDownloadedBytes / globalTotalBytes) * 100)
+              })
               return new Uint8Array(buffer)
             },
             () => {
-              // onProgress callback
-              globalDownloadedShards++
-              updateTask(nextTask.id, { 
-                progress: Math.min(100, (globalDownloadedShards / globalTotalShards) * 100),
-                downloadedShards: globalDownloadedShards,
-                totalShards: globalTotalShards
-              })
+              // onProgress chunk completed callback (optional, can leave empty or update to 100 on last)
             },
             dataShards,
             parityShards
