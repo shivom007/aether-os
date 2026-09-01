@@ -131,7 +131,13 @@ export function UploadZoneGlobal({ volumeId, parentId = null, kdfSalt, engine = 
           signal: abort.signal,
         })
 
-        const encoded = await encodeShards(body, allocation.dataShards, allocation.parityShards)
+        let encoded: { shards: Uint8Array[] }
+        if (allocation.dataShards === 1 && allocation.parityShards === 0) {
+          // ENTERPRISE VAULT FAST-PATH: Bypass Reed-Solomon completely!
+          encoded = { shards: [body] }
+        } else {
+          encoded = await encodeShards(body, allocation.dataShards, allocation.parityShards)
+        }
 
         // UPLOAD ALL SHARDS CONCURRENTLY WITH RETRIES
         const uploadPromises: Promise<void>[] = [];

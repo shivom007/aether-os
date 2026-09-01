@@ -47,16 +47,22 @@ func AllocateShards(c *fiber.Ctx) error {
 		return c.Status(400).JSON(fiber.Map{"error": "Invalid request"})
 	}
 
-	var fileVersion models.FileVersion
+	var result struct {
+		models.FileVersion
+		VolumeType       string
+		TargetProviderID *uint
+	}
 	if err := db.DB.Model(&models.FileVersion{}).
+		Select("file_versions.*, volumes.type as volume_type, volumes.target_provider_id").
 		Joins("JOIN files ON files.id = file_versions.file_id").
+		Joins("JOIN volumes ON volumes.id = files.volume_id").
 		Where("file_versions.id = ? AND files.user_id = ?", req.FileVersionID, userID).
-		First(&fileVersion).Error; err != nil {
+		First(&result).Error; err != nil {
 		return c.Status(404).JSON(fiber.Map{"error": "File version not found"})
 	}
 
 	var chunk models.Chunk
-	result := db.DB.Where("file_version_id = ? AND chunk_index = ?", req.FileVersionID, req.ChunkIndex).First(&chunk)
+	dbResult := db.DB.Where("file_version_id = ? AND chunk_index = ?", req.FileVersionID, req.ChunkIndex).First(&chunk)
 
 	var userProviders []models.UserProvider
 	db.DB.Where("user_id = ?", userID).Find(&userProviders)
@@ -65,10 +71,15 @@ func AllocateShards(c *fiber.Ctx) error {
 		return c.Status(400).JSON(fiber.Map{"error": "No storage providers linked. Please link a provider to upload files."})
 	}
 
-	if result.Error == gorm.ErrRecordNotFound {
-		// New chunk! Calculate dynamic math
-		chunk.DataShards = 10
-		chunk.ParityShards = 4
+	if dbResult.Error == gorm.ErrRecordNotFound {
+		// New chunk! Calculate dynamic math based on volume type
+		if result.VolumeType == "enterprise" {
+			chunk.DataShards = 1
+			chunk.ParityShards = 0
+		} else {
+			chunk.DataShards = 10
+			chunk.ParityShards = 4
+		}
 
 		chunk.FileVersionID = req.FileVersionID
 		chunk.ChunkIndex = req.ChunkIndex
@@ -77,7 +88,7 @@ func AllocateShards(c *fiber.Ctx) error {
 		if err := db.DB.Create(&chunk).Error; err != nil {
 			return c.Status(500).JSON(fiber.Map{"error": "Failed to create chunk"})
 		}
-	} else if result.Error != nil {
+	} else if dbResult.Error != nil {
 		return c.Status(500).JSON(fiber.Map{"error": "Failed to allocate chunk"})
 	}
 
@@ -107,8 +118,13 @@ func AllocateShards(c *fiber.Ctx) error {
 			continue // Skip already healthy shards!
 		}
 
-		p := userProviders[i%len(userProviders)]
-		providerName := fmt.Sprintf("UserProvider_%d", p.ID)
+		var providerName string
+		if result.VolumeType == "enterprise" && result.TargetProviderID != nil {
+			providerName = fmt.Sprintf("UserProvider_%d", *result.TargetProviderID)
+		} else {
+			p := userProviders[i%len(userProviders)]
+			providerName = fmt.Sprintf("UserProvider_%d", p.ID)
+		}
 
 		shards = append(shards, models.Shard{
 			ChunkID:        chunk.ID,

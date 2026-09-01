@@ -105,7 +105,16 @@ export function DownloadManager() {
           let originalSize = unencryptedSize + 16
           if (!isV2) originalSize += 12
           
-          const reconstructed = await reconstructShards(fetchedShards, originalSize, dataShards, parityShards)
+          let reconstructed: Uint8Array
+          if (dataShards === 1 && parityShards === 0) {
+            // ENTERPRISE VAULT FAST-PATH: Bypass Reed-Solomon completely!
+            const firstShardData = Object.values(fetchedShards)[0]
+            if (!firstShardData) throw new Error("Missing single shard data")
+            // In enterprise mode, the single shard is the exact encoded chunk
+            reconstructed = new Uint8Array(firstShardData).slice(0, originalSize)
+          } else {
+            reconstructed = await reconstructShards(fetchedShards, originalSize, dataShards, parityShards)
+          }
 
           let plaintext: Uint8Array
           if (isV2) {

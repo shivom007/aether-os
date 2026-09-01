@@ -249,6 +249,8 @@ export interface WebVolume {
   description: string | null
   master_key_fingerprint: string
   kdf_salt: string | null
+  type?: string
+  targetProviderId?: number | null
   created_at: ISODateString
   logical_size_bytes: number
   inode_count: number

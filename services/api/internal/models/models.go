@@ -34,6 +34,8 @@ type Volume struct {
 	Description          string    `json:"description"`
 	MasterKeyFingerprint string    `json:"masterKeyFingerprint"`
 	KdfSalt              string    `json:"kdfSalt"`
+	Type                 string    `gorm:"not null;default:'standard'" json:"type"`
+	TargetProviderID     *uint     `json:"targetProviderId,omitempty"`
 	CreatedAt            time.Time `json:"createdAt"`
 	UpdatedAt            time.Time `json:"updatedAt"`
 }

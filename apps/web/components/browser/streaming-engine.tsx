@@ -72,7 +72,14 @@ export function StreamingEngine({ volumeId, masterKey, engine = "v1", kdfSalt, o
         const isV2 = engine === "v2"
         if (!isV2) originalSize += 12 // IV
 
-        const reconstructed = await reconstructShards(fetchedShards, originalSize, dataShards, parityShards)
+        let reconstructed: Uint8Array
+        if (dataShards === 1 && parityShards === 0) {
+          const firstShardData = Object.values(fetchedShards)[0]
+          if (!firstShardData) throw new Error("Missing single shard data")
+          reconstructed = new Uint8Array(firstShardData).slice(0, originalSize)
+        } else {
+          reconstructed = await reconstructShards(fetchedShards, originalSize, dataShards, parityShards)
+        }
 
         // 6. Decrypt
         if (isV2) {

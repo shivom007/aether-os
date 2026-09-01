@@ -1,7 +1,7 @@
 "use client"
 
 import { useState } from "react"
-import { useMutation, useQueryClient } from "@tanstack/react-query"
+import { useMutation, useQueryClient, useQuery } from "@tanstack/react-query"
 import { toast } from "sonner"
 import {
   Dialog,
@@ -25,16 +25,26 @@ const NAME_RE = /^[a-zA-Z0-9_-]+$/
 export function CreateVolumeDialog({
   open,
   onOpenChange,
+  defaultType = "standard",
 }: {
   open: boolean
   onOpenChange: (v: boolean) => void
+  defaultType?: "standard" | "enterprise"
 }) {
   const [name, setName] = useState("")
   const [description, setDescription] = useState("")
   const [passphrase, setPassphrase] = useState("")
+  const [targetProviderId, setTargetProviderId] = useState<number | "">("")
   const [error, setError] = useState<string | null>(null)
   const [masterKey, setMasterKey] = useState<string | null>(null)
   const qc = useQueryClient()
+
+  // Fetch providers if enterprise
+  const { data: providers } = useQuery({
+    queryKey: ["providers"],
+    queryFn: () => api<any[]>("/api/providers"),
+    enabled: defaultType === "enterprise" && open,
+  })
 
   const create = useMutation({
     mutationFn: async () => {
@@ -42,20 +52,30 @@ export function CreateVolumeDialog({
         throw new Error("Name must be 1-255 chars, alphanumeric, _ or -")
       }
       if (passphrase.length < 8) throw new Error("Passphrase must be at least 8 chars")
+      if (defaultType === "enterprise" && !targetProviderId) {
+        throw new Error("Enterprise vaults require a pinned provider")
+      }
 
       // Zero-knowledge: derive master key client-side, never sent to server.
       const salt = random_salt()
       const { fingerprint: fp } = await derive_master_key(passphrase, salt)
       const saltB64 = bytesToBase64(salt)
 
+      const payload: any = {
+        name,
+        description,
+        kdf_salt: saltB64,
+        master_key_fingerprint: fp,
+        type: defaultType,
+      }
+
+      if (defaultType === "enterprise") {
+        payload.target_provider_id = Number(targetProviderId)
+      }
+
       const vol = await api<{ id: string }>("/api/volumes", {
         method: "POST",
-        body: JSON.stringify({
-          name,
-          description,
-          kdf_salt: saltB64,
-          master_key_fingerprint: fp,
-        }),
+        body: JSON.stringify(payload),
       })
       
       return { vol }
@@ -65,8 +85,9 @@ export function CreateVolumeDialog({
       setName("")
       setDescription("")
       setPassphrase("")
+      setTargetProviderId("")
       onOpenChange(false)
-      toast.success("Volume created")
+      toast.success(defaultType === "enterprise" ? "Enterprise Vault created" : "Volume created")
     },
     onError: (e: Error) => setError(e.message),
   })
@@ -76,9 +97,11 @@ export function CreateVolumeDialog({
       <Dialog open={open} onOpenChange={onOpenChange}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Create volume</DialogTitle>
+            <DialogTitle>{defaultType === "enterprise" ? "Create Enterprise Vault" : "Create volume"}</DialogTitle>
             <DialogDescription>
-              The master key is derived in your browser. We never see your passphrase.
+              {defaultType === "enterprise" 
+                ? "Direct 1:1 mapped E2EE storage. Master key is derived locally." 
+                : "The master key is derived in your browser. We never see your passphrase."}
             </DialogDescription>
           </DialogHeader>
 
@@ -89,11 +112,31 @@ export function CreateVolumeDialog({
                 id="vol-name"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="prod-vol-01"
+                placeholder={defaultType === "enterprise" ? "org-vault-01" : "prod-vol-01"}
                 autoComplete="off"
               />
               <FieldDescription>1-255 chars. Letters, digits, underscore, hyphen.</FieldDescription>
             </Field>
+            
+            {defaultType === "enterprise" && (
+              <Field>
+                <FieldLabel htmlFor="vol-provider">Target Provider</FieldLabel>
+                <select
+                  id="vol-provider"
+                  className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                  value={targetProviderId}
+                  onChange={(e) => setTargetProviderId(e.target.value ? Number(e.target.value) : "")}
+                >
+                  <option value="" disabled>Select a provider</option>
+                  {providers?.map(p => (
+                    <option key={p.id} value={p.id}>
+                      {p.provider} (ID: {p.id}) {p.status !== 'healthy' ? `(${p.status || 'unknown'})` : ''}
+                    </option>
+                  ))}
+                </select>
+                <FieldDescription>The vault will map exclusively to this provider (1:1 storage, no redundancy overhead).</FieldDescription>
+              </Field>
+            )}
             <Field>
               <FieldLabel htmlFor="vol-desc">Description</FieldLabel>
               <Textarea

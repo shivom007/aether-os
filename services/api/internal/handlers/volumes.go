@@ -12,6 +12,8 @@ type CreateVolumeRequest struct {
 	Description          string `json:"description"`
 	MasterKeyFingerprint string `json:"master_key_fingerprint"`
 	KdfSalt              string `json:"kdf_salt"`
+	Type                 string `json:"type"`
+	TargetProviderID     *uint  `json:"target_provider_id,omitempty"`
 }
 
 type UpdateVolumeRequest struct {
@@ -30,6 +32,14 @@ func CreateVolume(c *fiber.Ctx) error {
 		return c.Status(400).JSON(fiber.Map{"error": "Invalid request"})
 	}
 
+	volType := "standard"
+	if req.Type == "enterprise" {
+		volType = "enterprise"
+		if req.TargetProviderID == nil {
+			return c.Status(400).JSON(fiber.Map{"error": "Enterprise vault requires a target_provider_id"})
+		}
+	}
+
 	vol := models.Volume{
 		ID:                   req.ID,
 		UserID:               userID,
@@ -37,6 +47,8 @@ func CreateVolume(c *fiber.Ctx) error {
 		Description:          req.Description,
 		MasterKeyFingerprint: req.MasterKeyFingerprint,
 		KdfSalt:              req.KdfSalt,
+		Type:                 volType,
+		TargetProviderID:     req.TargetProviderID,
 	}
 
 	if err := db.DB.Create(&vol).Error; err != nil {

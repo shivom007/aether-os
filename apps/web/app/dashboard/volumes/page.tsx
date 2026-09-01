@@ -20,6 +20,8 @@ export default function VolumesPage() {
     queryFn: () => api<Volume[]>("/api/volumes"),
   })
 
+  const standardVolumes = data?.filter(v => !v.type || v.type === "standard") ?? []
+
   return (
     <div className="flex flex-col gap-6">
       <header className="flex items-center justify-between gap-4">
@@ -36,7 +38,7 @@ export default function VolumesPage() {
       </header>
 
       <VolumesTable
-        volumes={data ?? []}
+        volumes={standardVolumes}
         isLoading={isLoading}
         onSelect={(v) => setSelectedId(v.id)}
         baseHref="/dashboard/volumes"
