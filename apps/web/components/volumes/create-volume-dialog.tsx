@@ -128,9 +128,9 @@ export function CreateVolumeDialog({
                   onChange={(e) => setTargetProviderId(e.target.value ? Number(e.target.value) : "")}
                 >
                   <option value="" disabled>Select a provider</option>
-                  {providers?.map(p => (
+                  {providers?.filter(p => p.status === "healthy").map(p => (
                     <option key={p.id} value={p.id}>
-                      {p.provider} (ID: {p.id}) {p.status !== 'healthy' ? `(${p.status || 'unknown'})` : ''}
+                      {p.provider} (ID: {p.id})
                     </option>
                   ))}
                 </select>

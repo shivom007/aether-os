@@ -21,6 +21,8 @@ export async function GET() {
       description: v.description,
       master_key_fingerprint: v.masterKeyFingerprint,
       kdf_salt: v.kdfSalt,
+      type: (v as any).type,
+      targetProviderId: (v as any).targetProviderId,
       created_at: v.createdAt,
       logical_size_bytes: 0, // We can aggregate this later if needed
       inode_count: 0,
@@ -37,6 +39,8 @@ const Body = z.object({
   description: z.string().max(2000).optional().nullable(),
   kdf_salt: z.string().min(8),
   master_key_fingerprint: z.string().min(10).max(200).optional(),
+  type: z.enum(["standard", "enterprise"]).optional(),
+  target_provider_id: z.number().optional(),
 })
 
 export async function POST(req: NextRequest) {
@@ -45,18 +49,20 @@ export async function POST(req: NextRequest) {
   const token = await getGoAssertion()
   const parsed = Body.safeParse(await req.json().catch(() => null))
   if (!parsed.success) return fail(parsed.error.issues[0]?.message || "Invalid body", 400)
-  const { name, description, kdf_salt, master_key_fingerprint } = parsed.data
+  const { name, description, kdf_salt, master_key_fingerprint, type, target_provider_id } = parsed.data
 
   // Generate a random ID for the volume since the client doesn't send one
   const volId = crypto.randomUUID()
 
   try {
-    const goBody: GoCreateVolumeRequest = {
+    const goBody: any = {
       id: volId,
       name,
       description: description || "",
       master_key_fingerprint: master_key_fingerprint || "unverified",
       kdf_salt,
+      type: type || "standard",
+      target_provider_id: target_provider_id,
     }
 
     const result = await goFetch<GoVolume>("/volumes", {
@@ -72,6 +78,8 @@ export async function POST(req: NextRequest) {
       description: result.description,
       master_key_fingerprint: result.masterKeyFingerprint,
       kdf_salt: result.kdfSalt,
+      type: (result as any).type,
+      targetProviderId: (result as any).targetProviderId,
       created_at: result.createdAt,
       logical_size_bytes: 0,
       inode_count: 0,
