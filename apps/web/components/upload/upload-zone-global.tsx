@@ -76,7 +76,42 @@ export function UploadZoneGlobal({ volumeId, parentId = null, kdfSalt, engine = 
       inodeId = inode.id
       updateFile(fileId, { status: "uploading", inodeId: inode.id })
 
-      const dynamicChunkSize = isVideo ? (5 * 1024 * 1024) : Math.max(1, file.size)
+      // Determine dynamic chunk size
+      let dynamicChunkSize = isVideo ? (5 * 1024 * 1024) : Math.max(1, file.size)
+      
+      try {
+        const [vol, providers] = await Promise.all([
+          api<any>(`/api/volumes/${vId}`),
+          api<any[]>('/api/providers')
+        ]);
+        
+        if (vol && vol.type === "enterprise") {
+          const provider = providers.find(p => String(p.id) === String(vol.targetProviderId));
+          if (provider) {
+            const providerType = provider.provider_type;
+            if (providerType === "gdrive") {
+              dynamicChunkSize = 64 * 1024 * 1024;
+            } else if (providerType === "dropbox") {
+              dynamicChunkSize = 32 * 1024 * 1024;
+            } else if (providerType === "s3" || providerType === "b2" || providerType === "azure") {
+              dynamicChunkSize = 16 * 1024 * 1024;
+            } else {
+              dynamicChunkSize = 64 * 1024 * 1024;
+            }
+          } else {
+            dynamicChunkSize = 64 * 1024 * 1024; // Default safe max chunk
+          }
+        } else {
+          // Standard volume fallback to prevent RAM crashes on large files
+          if (!isVideo && file.size > 20 * 1024 * 1024) {
+            dynamicChunkSize = 10 * 1024 * 1024; // 10MB chunks for standard large files
+          }
+        }
+      } catch (err) {
+        console.warn("Failed to fetch volume/provider for chunk strategy, using defaults", err)
+        if (file.size > 20 * 1024 * 1024) dynamicChunkSize = 10 * 1024 * 1024;
+      }
+
       const totalChunks = Math.max(1, Math.ceil(file.size / dynamicChunkSize))
       
       let globalCompletedShards = 0;

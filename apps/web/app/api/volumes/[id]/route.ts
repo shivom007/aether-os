@@ -38,6 +38,8 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
       description: volume.description,
       master_key_fingerprint: volume.masterKeyFingerprint,
       kdf_salt: volume.kdfSalt,
+      type: volume.type,
+      targetProviderId: volume.targetProviderId,
       created_at: volume.createdAt,
       logical_size_bytes: totalSize,
       inode_count: files.length,
