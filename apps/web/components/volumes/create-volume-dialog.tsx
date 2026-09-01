@@ -130,7 +130,7 @@ export function CreateVolumeDialog({
                   <option value="" disabled>Select a provider</option>
                   {providers?.filter(p => p.status === "healthy").map(p => (
                     <option key={p.id} value={p.id}>
-                      {p.provider} (ID: {p.id})
+                      {p.provider_type === "gdrive" ? "Google Drive" : p.provider_type === "dropbox" ? "Dropbox" : p.provider_type?.toUpperCase()} {p.bucket && `- ${p.bucket}`} (ID: {p.id})
                     </option>
                   ))}
                 </select>
