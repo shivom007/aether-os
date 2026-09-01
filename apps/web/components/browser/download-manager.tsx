@@ -73,9 +73,6 @@ export function DownloadManager() {
             // Fallback to memory blob if user denied or API failed
           }
         }
-        
-        const chunkData: Uint8Array[] = [] // only used if fileStream is null
-
         const fetchAndDecrypt = async (chunkIndex: number) => {
           const chunkShards = chunksMap.get(chunkIndex)
           if (!chunkShards || chunkShards.length === 0) throw new Error(`Chunk ${chunkIndex} missing from DB`)
