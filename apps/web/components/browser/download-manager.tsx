@@ -58,11 +58,27 @@ export function DownloadManager() {
         }
 
         let globalDownloadedBytes = 0
-        const globalTotalBytes = nextTask.inode.size_bytes + (totalChunks * DATA_SHARDS * 28) // approximate encrypted size
+        const globalTotalBytes = nextTask.inode.size_bytes + (totalChunks * DATA_SHARDS * 28)
 
-        for (let i = 0; i < totalChunks; i++) {
-          const chunkShards = chunksMap.get(i)
-          if (!chunkShards || chunkShards.length === 0) throw new Error(`Chunk ${i} is entirely missing from the database.`)
+        // Attempt to get a direct disk stream to avoid RAM crashes on massive files
+        let fileStream: any = null
+        if ('showSaveFilePicker' in window) {
+          try {
+            const handle = await (window as any).showSaveFilePicker({
+              suggestedName: nextTask.inode.name
+            })
+            fileStream = await handle.createWritable()
+          } catch (e: any) {
+            if (e.name === 'AbortError') throw new Error("cancelled")
+            // Fallback to memory blob if user denied or API failed
+          }
+        }
+        
+        const chunkData: Uint8Array[] = [] // only used if fileStream is null
+
+        const fetchAndDecrypt = async (chunkIndex: number) => {
+          const chunkShards = chunksMap.get(chunkIndex)
+          if (!chunkShards || chunkShards.length === 0) throw new Error(`Chunk ${chunkIndex} missing from DB`)
           
           const dataShards = chunkShards[0].data_shards || DATA_SHARDS
           const parityShards = chunkShards[0].parity_shards || (chunkShards.length - dataShards)
@@ -98,14 +114,13 @@ export function DownloadManager() {
                 
                 const fullBuffer = new Uint8Array(receivedLength)
                 let position = 0
-                for (const chunk of chunks) {
-                  fullBuffer.set(chunk, position)
-                  position += chunk.length
+                for (const c of chunks) {
+                  fullBuffer.set(c, position)
+                  position += c.length
                 }
                 return fullBuffer
               }
               
-              // Fallback for older browsers
               const buffer = await res.arrayBuffer()
               globalDownloadedBytes += buffer.byteLength
               updateTask(nextTask.id, { 
@@ -113,14 +128,10 @@ export function DownloadManager() {
               })
               return new Uint8Array(buffer)
             },
-            () => {
-              // onProgress chunk completed callback (optional, can leave empty or update to 100 on last)
-            },
-            dataShards,
-            parityShards
+            () => {}, dataShards, parityShards
           )
           
-          const isLastChunk = i === totalChunks - 1
+          const isLastChunk = chunkIndex === totalChunks - 1
           const isVideo = nextTask.inode.mime_type?.startsWith("video/")
           const dynamicChunkSize = isVideo ? (5 * 1024 * 1024) : Math.max(1, nextTask.inode.size_bytes)
           
@@ -134,16 +145,13 @@ export function DownloadManager() {
           }
           
           const isV2 = nextTask.engine === "v2"
-          
           let originalSize = unencryptedSize + 16
           if (!isV2) originalSize += 12
           
           let reconstructed: Uint8Array
           if (dataShards === 1 && parityShards === 0) {
-            // ENTERPRISE VAULT FAST-PATH: Bypass Reed-Solomon completely!
             const firstShardData = Object.values(fetchedShards)[0]
             if (!firstShardData) throw new Error("Missing single shard data")
-            // In enterprise mode, the single shard is the exact encoded chunk
             reconstructed = new Uint8Array(firstShardData).slice(0, originalSize)
           } else {
             reconstructed = await reconstructShards(fetchedShards, originalSize, dataShards, parityShards)
@@ -152,33 +160,55 @@ export function DownloadManager() {
           let plaintext: Uint8Array
           if (isV2) {
             const saltBytes = fromB64(nextTask.kdfSalt)
-            const { chunkKey, nonce } = await derive_chunk_key_v2(masterKey, saltBytes, nextTask.volumeId, i)
-            const aadString = `aether:v2:${nextTask.volumeId}:${i}:${totalChunks}`
+            const { chunkKey, nonce } = await derive_chunk_key_v2(masterKey, saltBytes, nextTask.volumeId, chunkIndex)
+            const aadString = `aether:v2:${nextTask.volumeId}:${chunkIndex}:${totalChunks}`
             const aad = new TextEncoder().encode(aadString)
             plaintext = await decrypt_chunk_v2(reconstructed, chunkKey, nonce, aad)
           } else {
             const iv = reconstructed.slice(0, 12)
             const ciphertext = reconstructed.slice(12)
-            const chunkKey = await derive_chunk_key(masterKey, nextTask.volumeId, i)
+            const chunkKey = await derive_chunk_key(masterKey, nextTask.volumeId, chunkIndex)
             plaintext = await decrypt_chunk(ciphertext, iv, chunkKey)
           }
           
-          chunkData.push(plaintext)
+          return plaintext
         }
 
-        const mime = nextTask.inode.mime_type || "application/octet-stream"
-        const blob = new Blob(chunkData as any[], { type: mime })
+        // The Pipeline Loop
+        let prefetchPromise = totalChunks > 0 ? fetchAndDecrypt(0) : Promise.resolve(new Uint8Array(0))
+        
+        for (let i = 0; i < totalChunks; i++) {
+          const plaintext = await prefetchPromise;
+          
+          // Kick off the NEXT chunk download immediately while we write this one
+          if (i + 1 < totalChunks) {
+            prefetchPromise = fetchAndDecrypt(i + 1);
+          }
 
-        // Memory Zeroing: Securely wipe the decrypted chunks from RAM now that the Blob has copied them
-        chunkData.forEach(c => c.fill(0))
-        const url = URL.createObjectURL(blob)
-        const a = document.createElement("a")
-        a.href = url
-        a.download = nextTask.inode.name
-        document.body.appendChild(a)
-        a.click()
-        document.body.removeChild(a)
-        setTimeout(() => URL.revokeObjectURL(url), 2000)
+          if (fileStream) {
+            await fileStream.write(plaintext)
+            plaintext.fill(0) // Wipe from RAM
+          } else {
+            chunkData.push(plaintext)
+          }
+        }
+
+        if (fileStream) {
+          await fileStream.close()
+        } else {
+          // Memory fallback
+          const mime = nextTask.inode.mime_type || "application/octet-stream"
+          const blob = new Blob(chunkData as any[], { type: mime })
+          chunkData.forEach(c => c.fill(0))
+          const url = URL.createObjectURL(blob)
+          const a = document.createElement("a")
+          a.href = url
+          a.download = nextTask.inode.name
+          document.body.appendChild(a)
+          a.click()
+          document.body.removeChild(a)
+          setTimeout(() => URL.revokeObjectURL(url), 2000)
+        }
 
         toast.success(`${nextTask.inode.name} downloaded`)
         updateTask(nextTask.id, { status: "complete", progress: 100 })
