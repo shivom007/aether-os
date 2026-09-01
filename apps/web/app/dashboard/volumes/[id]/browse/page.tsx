@@ -43,6 +43,7 @@ export default function BrowsePage({ params }: { params: Promise<{ id: string }>
               parentId={currentDirId}
               kdfSalt={volume?.kdf_salt ?? null}
               engine="v2"
+              volumeType={volume?.type as any}
               onUploadComplete={() => {
                 qc.invalidateQueries({ queryKey: ["inodes-children"] })
                 qc.invalidateQueries({ queryKey: ["inodes-root", volumeId] })

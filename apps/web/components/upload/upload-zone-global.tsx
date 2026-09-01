@@ -27,10 +27,12 @@ export interface UploadZoneGlobalProps {
   parentId?: string | null
   kdfSalt: string | null // base64
   engine?: "v1" | "v2"
+  volumeType?: "standard" | "enterprise"
   onUploadComplete?: (inodeId: string) => void
 }
 
-export function UploadZoneGlobal({ volumeId, parentId = null, kdfSalt, engine = "v1", onUploadComplete }: UploadZoneGlobalProps) {
+export function UploadZoneGlobal(props: UploadZoneGlobalProps) {
+  const { volumeId, parentId = null, kdfSalt, engine = "v1", onUploadComplete, volumeType } = props;
   const { requestPassphrase } = usePassphrasePrompt()
   const { files, addFiles, updateFile, abortFile } = useUploadStore()
   
@@ -258,9 +260,17 @@ export function UploadZoneGlobal({ volumeId, parentId = null, kdfSalt, engine = 
       const validFiles: File[] = []
       for (const f of acceptedFiles) {
         const isVideo = isLikelyVideoFile(f)
-        const maxSize = isVideo ? (1024 * 1024 * 1024) : (100 * 1024 * 1024) 
+        let maxSize = isVideo ? (1024 * 1024 * 1024) : (100 * 1024 * 1024) 
+        
+        if (props.volumeType === "enterprise") {
+          maxSize = 50 * 1024 * 1024 * 1024; // 50 GB limit for enterprise
+        } else {
+          maxSize = 5 * 1024 * 1024 * 1024; // 5 GB limit for standard since we now have dynamic chunking
+        }
+
         if (f.size > maxSize) {
-          toast.error(`File ${f.name} exceeds the ${isVideo ? "1GB" : "100MB"} limit.`)
+          const limitStr = props.volumeType === "enterprise" ? "50GB" : "5GB"
+          toast.error(`File ${f.name} exceeds the ${limitStr} limit.`)
         } else {
           validFiles.push(f)
         }
