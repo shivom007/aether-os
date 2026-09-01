@@ -175,22 +175,30 @@ export function DownloadManager() {
           return plaintext
         }
 
-        // The True Pipeline Loop: Network and CPU run completely concurrently
-        let nextNetworkPromise = totalChunks > 0 ? fetchChunkNetwork(0) : Promise.resolve(null)
+        // The True Pipeline Loop: Network and CPU run completely concurrently with Sliding Window
+        const MAX_CONCURRENCY = 3; // Safe limit to avoid rate-limiting and OOM
+        const fetchPromises: Promise<any>[] = [];
+        
+        // Pre-fill the initial sliding window
+        for (let i = 0; i < Math.min(MAX_CONCURRENCY, totalChunks); i++) {
+          fetchPromises.push(fetchChunkNetwork(i));
+        }
         
         for (let i = 0; i < totalChunks; i++) {
-          // 1. Wait for network download of Chunk i
-          const networkResult = await nextNetworkPromise;
+          // 1. Wait for network download of Chunk i to maintain strict disk ordering
+          const networkResult = await fetchPromises[i];
           if (!networkResult) break;
           
-          // 2. AS SOON AS network finishes, kick off network download of Chunk i+1
-          if (i + 1 < totalChunks) {
-            nextNetworkPromise = fetchChunkNetwork(i + 1);
+          // 2. As soon as Chunk i finishes, shift the window and kick off the next chunk
+          const nextIndexToStart = i + MAX_CONCURRENCY;
+          if (nextIndexToStart < totalChunks) {
+            fetchPromises.push(fetchChunkNetwork(nextIndexToStart));
           }
 
-          // 3. Now hand Chunk i to the CPU for decryption (blocks the loop, but network i+1 is running in background!)
+          // 3. Hand Chunk i to the CPU for decryption (blocks this loop, but background network continues!)
           const plaintext = await decryptChunkData(i, networkResult.fetchedShards, networkResult.dataShards, networkResult.parityShards);
 
+          // 4. Stream sequentially to disk
           if (fileStream) {
             await fileStream.write(plaintext)
             plaintext.fill(0) // Wipe from RAM

@@ -121,11 +121,10 @@ export function UploadZoneGlobal(props: UploadZoneGlobalProps) {
       
       updateFile(fileId, { uploaded: 0, total: totalChunks * 4 }) // Temporary guess for total
       
-      for (let i = 0; i < totalChunks; i++) {
+      const processChunk = async (i: number) => {
         if (abort.signal.aborted) throw new Error("cancelled")
         if (inode.completedChunks?.includes(i)) {
-          // We will correct the globalCompletedShards once we know the shard math
-          continue; // Skip this chunk, it's already uploaded!
+          return; // Skip this chunk, it's already uploaded!
         }
 
         const start = i * dynamicChunkSize
@@ -139,23 +138,17 @@ export function UploadZoneGlobal(props: UploadZoneGlobalProps) {
           const aadString = `aether:v2:${vId}:${i}:${totalChunks}`
           const aad = new TextEncoder().encode(aadString)
           const ciphertext = await encrypt_chunk_v2(slice, chunkKey, nonce, aad)
-          
-          // Memory Zeroing: Securely wipe the plaintext bytes from RAM
           slice.fill(0)
           body = ciphertext
         } else {
           const chunkKey = await derive_chunk_key(masterKey, vId, i)
           const { iv, ciphertext } = await encrypt_chunk(slice, chunkKey)
-          
-          // Memory Zeroing: Securely wipe the plaintext bytes from RAM
           slice.fill(0)
-
           body = new Uint8Array(iv.length + ciphertext.length)
           body.set(iv, 0)
           body.set(ciphertext, iv.length)
         }
 
-        // SHARD ALLOCATION
         const { allocation } = await api<ChunkAllocationResponse>(`/api/jobs/chunk`, {
           method: "POST",
           headers: {
@@ -170,13 +163,11 @@ export function UploadZoneGlobal(props: UploadZoneGlobalProps) {
 
         let encoded: { shards: Uint8Array[] }
         if (allocation.dataShards === 1 && allocation.parityShards === 0) {
-          // ENTERPRISE VAULT FAST-PATH: Bypass Reed-Solomon completely!
           encoded = { shards: [body] }
         } else {
           encoded = await encodeShards(body, allocation.dataShards, allocation.parityShards)
         }
 
-        // UPLOAD ALL SHARDS CONCURRENTLY WITH RETRIES
         const uploadPromises: Promise<void>[] = [];
         const totalShards = allocation.allocations.length;
         
@@ -197,7 +188,6 @@ export function UploadZoneGlobal(props: UploadZoneGlobalProps) {
             if (abort.signal.aborted) throw new Error("cancelled");
 
             const formData = new FormData();
-            // MUST append shardId FIRST so the Go server knows which shard to stream to
             formData.append("shardId", String(shard.shardId));
             formData.append("file", new Blob([encoded.shards[idxShard] as any]), `shard_${i}_${idxShard}`);
 
@@ -218,7 +208,6 @@ export function UploadZoneGlobal(props: UploadZoneGlobalProps) {
             } catch (err: any) {
               if (err.name === 'AbortError' || err.message === 'cancelled') throw err;
               if (attempt < 3) {
-                console.warn(`Shard upload failed, retrying (${attempt}/3)...`, err);
                 await new Promise(r => setTimeout(r, attempt * 1000));
                 return uploadWithRetry(attempt + 1);
               }
@@ -231,6 +220,29 @@ export function UploadZoneGlobal(props: UploadZoneGlobalProps) {
 
         await Promise.all(uploadPromises);
       }
+
+      // Sliding Window Concurrency
+      const MAX_CHUNK_CONCURRENCY = props.volumeType === "enterprise" ? 3 : 1; 
+      // Note: Standard volumes upload 14 shards concurrently per chunk, so we keep them at 1 chunk to avoid 42 concurrent connections.
+      // Enterprise volumes upload 1 shard per chunk, so we can safely process 3 chunks concurrently.
+
+      const activeUploads: Promise<void>[] = [];
+      
+      for (let i = 0; i < totalChunks; i++) {
+        if (abort.signal.aborted) throw new Error("cancelled")
+        
+        const p = processChunk(i).then(() => {
+          activeUploads.splice(activeUploads.indexOf(p), 1);
+        });
+        
+        activeUploads.push(p);
+        
+        if (activeUploads.length >= MAX_CHUNK_CONCURRENCY) {
+          await Promise.race(activeUploads);
+        }
+      }
+      
+      await Promise.all(activeUploads);
 
       updateFile(fileId, { status: "complete" })
       // Call complete callback via window to avoid closure stale state
