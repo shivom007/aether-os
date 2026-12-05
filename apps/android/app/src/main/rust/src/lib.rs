@@ -1,119 +1,2129 @@
+//! Unified pure-Rust `AetherEngine` + Tailscale Peer Sync JNI bridge for Android.
+//!
+//! All methods expose JSON envelopes `{"ok":true,"data":...}` or `{"ok":false,"error":"..."}`
+//! so Rust never panics across the JNI boundary.
+
+use std::net::SocketAddr;
+use std::ops::Range;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use aether_domain::{JobStatus, JobType, ProviderKind, VolumeId, VolumeKind};
+use aether_engine::{AetherEngine, TransferKind, TransferStage, UploadOptions};
+use aether_media::LocalRangeBridge;
+use aether_providers::{
+    bytes_to_stream, exchange_oauth_code, start_pkce_loopback, LocalFsProvider, OAuthProviderKind,
+    ProviderConfig, ProviderError, StorageProvider,
+};
+use aether_store::{MemorySecretStore, PeerConfigRecord};
+use aether_sync::{
+    hash_bearer_token, open_json_bundle, seal_json_bundle, PairingPayload, PeerClient,
+    PeerHealthResponse, PeerSyncRequest, PeerSyncResponse, SyncedProviderPayload,
+};
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::header::{
+    ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
+};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use bytes::Bytes;
+use futures::StreamExt;
+use jni::objects::{JByteArray, JClass, JString};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring, JNI_TRUE};
 use jni::JNIEnv;
-use jni::objects::{JClass, JByteArray};
-use jni::sys::jbyteArray;
-use reed_solomon_erasure::galois_8::ReedSolomon;
-use std::sync::OnceLock;
+use secrecy::SecretString;
+use serde::Serialize;
+use tokio::net::TcpListener;
+use tokio::runtime::Runtime;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio_util::sync::CancellationToken;
 
-const DATA_SHARDS: usize = 10;
-const PARITY_SHARDS: usize = 4;
-const TOTAL_SHARDS: usize = DATA_SHARDS + PARITY_SHARDS;
+const DEFAULT_MOBILE_PEER_PORT: u16 = 17444;
 
-static RS_ENCODER: OnceLock<ReedSolomon> = OnceLock::new();
+static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+static ENGINE_STATE: OnceLock<Mutex<Option<AndroidEngineState>>> = OnceLock::new();
 
-fn get_encoder() -> &'static ReedSolomon {
-    RS_ENCODER.get_or_init(|| {
-        ReedSolomon::new(DATA_SHARDS, PARITY_SHARDS)
-            .expect("Failed to create ReedSolomon encoder")
+#[derive(Debug, Clone, Serialize)]
+struct OAuthStatusDto {
+    state: String,
+    message: String,
+    authorize_url: Option<String>,
+}
+
+impl Default for OAuthStatusDto {
+    fn default() -> Self {
+        Self {
+            state: "idle".into(),
+            message: String::new(),
+            authorize_url: None,
+        }
+    }
+}
+
+struct AndroidEngineState {
+    engine: AetherEngine,
+    shutdown: CancellationToken,
+    active_bridge: Arc<AsyncMutex<Option<LocalRangeBridge>>>,
+    oauth_status: Arc<Mutex<OAuthStatusDto>>,
+    db_path: String,
+    mobile_peer_port: u16,
+    mobile_peer_host: Arc<Mutex<Option<String>>>,
+}
+
+fn get_mobile_peer_base_url() -> Option<String> {
+    let guard = state_cell().lock().ok()?;
+    let st = guard.as_ref()?;
+    if st.mobile_peer_port == 0 {
+        return None;
+    }
+    let host = st.mobile_peer_host.lock().ok()?.clone()?;
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(format!("http://{trimmed}:{}", st.mobile_peer_port))
+}
+
+fn set_mobile_peer_host(host: &str) {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(guard) = state_cell().lock() {
+        if let Some(st) = guard.as_ref() {
+            if let Ok(mut h) = st.mobile_peer_host.lock() {
+                *h = Some(trimmed.to_owned());
+            }
+        }
+    }
+}
+
+fn runtime() -> Result<&'static Runtime, String> {
+    if let Some(rt) = RUNTIME.get() {
+        return Ok(rt);
+    }
+    let built = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
+    let _ = RUNTIME.set(built);
+    RUNTIME
+        .get()
+        .ok_or_else(|| "runtime initialization race".to_owned())
+}
+
+fn state_cell() -> &'static Mutex<Option<AndroidEngineState>> {
+    ENGINE_STATE.get_or_init(|| Mutex::new(None))
+}
+
+#[allow(clippy::type_complexity)]
+fn get_engine_snapshot() -> Result<
+    (
+        AetherEngine,
+        Arc<AsyncMutex<Option<LocalRangeBridge>>>,
+        Arc<Mutex<OAuthStatusDto>>,
+        String,
+    ),
+    String,
+> {
+    let guard = state_cell()
+        .lock()
+        .map_err(|_| "engine state lock poisoned".to_owned())?;
+    let st = guard
+        .as_ref()
+        .ok_or_else(|| "AetherEngine is not initialized yet".to_owned())?;
+    Ok((
+        st.engine.clone(),
+        Arc::clone(&st.active_bridge),
+        Arc::clone(&st.oauth_status),
+        st.db_path.clone(),
+    ))
+}
+
+fn ok_json<T: Serialize>(data: &T) -> String {
+    #[derive(Serialize)]
+    struct Envelope<'a, T> {
+        ok: bool,
+        data: &'a T,
+    }
+    serde_json::to_string(&Envelope { ok: true, data }).unwrap_or_else(|e| err_json(&e.to_string()))
+}
+
+fn err_json(msg: &str) -> String {
+    #[derive(Serialize)]
+    struct ErrEnvelope<'a> {
+        ok: bool,
+        error: &'a str,
+    }
+    serde_json::to_string(&ErrEnvelope {
+        ok: false,
+        error: msg,
+    })
+    .unwrap_or_else(|_| r#"{"ok":false,"error":"serialization failed"}"#.to_owned())
+}
+
+fn to_jstring(env: &mut JNIEnv<'_>, s: String) -> jstring {
+    match env.new_string(s) {
+        Ok(js) => js.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+fn read_jstring(env: &mut JNIEnv<'_>, js: &JString<'_>, field: &str) -> Result<String, String> {
+    env.get_string(js)
+        .map(|s| s.into())
+        .map_err(|e| format!("failed to read JNI string {field}: {e}"))
+}
+
+fn finish_json_result<T: Serialize>(env: &mut JNIEnv<'_>, res: Result<T, String>) -> jstring {
+    let s = match res {
+        Ok(val) => ok_json(&val),
+        Err(msg) => err_json(&msg),
+    };
+    to_jstring(env, s)
+}
+
+#[derive(Serialize)]
+struct VolumeDto {
+    id: String,
+    name: String,
+    description: String,
+    kind: String,
+    crypto_version: u8,
+    data_shards: u16,
+    parity_shards: u16,
+    target_provider_id: Option<i64>,
+    unlocked: bool,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Serialize)]
+struct ProviderDto {
+    id: i64,
+    kind: String,
+    display_name: String,
+    status: String,
+    latency_ms: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct FolderDto {
+    id: i64,
+    volume_id: String,
+    parent_id: Option<i64>,
+    name: String,
+    created_at: String,
+}
+
+#[derive(Serialize)]
+struct FileDto {
+    id: i64,
+    volume_id: String,
+    volume_name: String,
+    folder_id: Option<i64>,
+    name: String,
+    size_bytes: u64,
+    mime_type: String,
+    has_thumbnail: bool,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Serialize)]
+struct DirectoryDto {
+    folders: Vec<FolderDto>,
+    files: Vec<FileDto>,
+}
+
+#[derive(Serialize)]
+struct TransferDto {
+    transfer_id: String,
+    volume_id: String,
+    name: String,
+    kind: String,
+    stage: String,
+    total_bytes: u64,
+    completed_bytes: u64,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct JobCountsDto {
+    queued: u64,
+    running: u64,
+    completed: u64,
+    failed: u64,
+}
+
+#[derive(Serialize)]
+struct JobDto {
+    id: i64,
+    job_type: String,
+    status: String,
+    attempts: u32,
+    max_attempts: u32,
+    last_error: Option<String>,
+    created_at: String,
+}
+
+#[derive(Serialize)]
+struct ActivityDto {
+    transfers: Vec<TransferDto>,
+    job_counts: JobCountsDto,
+    jobs: Vec<JobDto>,
+}
+
+#[derive(Serialize)]
+struct MediaStreamDto {
+    url: String,
+    file_name: String,
+    mime_type: String,
+    size_bytes: u64,
+}
+
+#[derive(Serialize)]
+struct PairResultDto {
+    peer_url: String,
+    desktop_name: String,
+    providers_synced: usize,
+    volumes_synced: usize,
+    files_synced: usize,
+}
+
+#[derive(Serialize)]
+struct SyncResultDto {
+    providers_synced: usize,
+    volumes_upserted: usize,
+    folders_upserted: usize,
+    files_upserted: usize,
+    tombstones_applied: usize,
+    server_time: String,
+}
+
+#[derive(Serialize)]
+struct DesktopStatusDto {
+    paired: bool,
+    peer_url: Option<String>,
+    device_name: Option<String>,
+    last_sync_at: Option<String>,
+    online: bool,
+    latency_ms: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct EngineInfoDto {
+    db_path: String,
+    crypto_version: String,
+    provider_count: usize,
+    volume_count: usize,
+    unlocked_count: usize,
+}
+
+fn provider_kind_tag(k: ProviderKind) -> &'static str {
+    match k {
+        ProviderKind::S3 => "s3",
+        ProviderKind::R2 => "r2",
+        ProviderKind::B2 => "b2",
+        ProviderKind::Gdrive => "gdrive",
+        ProviderKind::Dropbox => "dropbox",
+        ProviderKind::Azure => "azure",
+        ProviderKind::Local => "local",
+        ProviderKind::Peer => "peer",
+    }
+}
+
+fn map_volume_dto(v: aether_domain::Volume, unlocked: bool) -> VolumeDto {
+    VolumeDto {
+        id: v.id.to_string(),
+        name: v.name,
+        description: v.description,
+        kind: match v.volume_kind {
+            VolumeKind::Standard => "multi_cloud".into(),
+            VolumeKind::Enterprise => "single_cloud".into(),
+        },
+        crypto_version: u8::from(v.crypto_version),
+        data_shards: v.default_data_shards,
+        parity_shards: v.default_parity_shards,
+        target_provider_id: v.target_provider_id,
+        unlocked,
+        created_at: v.created_at.to_rfc3339(),
+        updated_at: v.updated_at.to_rfc3339(),
+    }
+}
+
+fn map_provider_dto(p: aether_domain::UserProvider) -> ProviderDto {
+    ProviderDto {
+        id: p.id,
+        kind: provider_kind_tag(p.provider_kind).into(),
+        display_name: p.display_name,
+        status: p.status,
+        latency_ms: p.ewma_latency_ms,
+    }
+}
+
+async fn apply_synced_providers(
+    engine: &AetherEngine,
+    providers: &[SyncedProviderPayload],
+    self_base_url: Option<&str>,
+) -> Result<usize, String> {
+    let normalized_self = self_base_url.map(|u| u.trim_end_matches('/'));
+    let mut count = 0usize;
+    for sp in providers {
+        if matches!(sp.config, ProviderConfig::Local { .. }) {
+            continue;
+        }
+        if let ProviderConfig::RemotePeer { ref base_url, .. } = sp.config {
+            if normalized_self == Some(base_url.trim_end_matches('/')) {
+                continue;
+            }
+        }
+        let cfg_json = serde_json::to_vec(&sp.config).map_err(|e| e.to_string())?;
+        engine
+            .store()
+            .upsert_synced_provider(&sp.sync_key, sp.kind, &sp.display_name, &cfg_json)
+            .await
+            .map_err(|e| e.to_string())?;
+        count += 1;
+    }
+    if count > 0 {
+        engine.reload_providers().await.map_err(|e| e.to_string())?;
+    }
+    Ok(count)
+}
+
+async fn build_mobile_export_providers(
+    engine: &AetherEngine,
+    device_name: &str,
+    device_token: &str,
+    mobile_base_url: Option<&str>,
+) -> Result<Vec<SyncedProviderPayload>, String> {
+    let raw_providers = engine
+        .store()
+        .export_providers_with_sync_keys()
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for (prov, sync_key, cfg_json) in raw_providers {
+        let Ok(cfg) = serde_json::from_slice::<ProviderConfig>(&cfg_json) else {
+            continue;
+        };
+        match cfg {
+            ProviderConfig::Local { .. } => {
+                if let Some(base_url) = mobile_base_url {
+                    let label = if device_name.trim().is_empty() {
+                        prov.display_name
+                    } else {
+                        format!("{} — {}", device_name.trim(), prov.display_name)
+                    };
+                    out.push(SyncedProviderPayload {
+                        sync_key,
+                        kind: ProviderKind::Peer,
+                        display_name: label,
+                        config: ProviderConfig::RemotePeer {
+                            base_url: base_url.to_owned(),
+                            remote_provider_id: prov.id,
+                            auth_token: device_token.to_owned(),
+                        },
+                    });
+                }
+            }
+            ProviderConfig::RemotePeer { .. } => {
+                // Do not echo RemotePeer loops back to Desktop.
+            }
+            cloud_cfg => {
+                out.push(SyncedProviderPayload {
+                    sync_key,
+                    kind: prov.provider_kind,
+                    display_name: prov.display_name,
+                    config: cloud_cfg,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Clone)]
+struct MobilePeerState {
+    engine: AetherEngine,
+    peer_port: u16,
+    peer_host: Arc<Mutex<Option<String>>>,
+}
+
+impl MobilePeerState {
+    fn base_url(&self) -> Option<String> {
+        let guard = self.peer_host.lock().ok()?;
+        let host = guard.as_deref()?.trim();
+        if host.is_empty() || self.peer_port == 0 {
+            return None;
+        }
+        Some(format!("http://{host}:{}", self.peer_port))
+    }
+}
+
+fn mobile_api_err(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, msg.into()).into_response()
+}
+
+async fn authenticate_mobile_peer(
+    headers: &HeaderMap,
+    engine: &AetherEngine,
+) -> Result<PeerConfigRecord, Response> {
+    let auth = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| mobile_api_err(StatusCode::UNAUTHORIZED, "missing bearer token"))?;
+
+    let peer_cfg = engine
+        .store()
+        .load_peer_config()
+        .await
+        .map_err(|e| mobile_api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| mobile_api_err(StatusCode::UNAUTHORIZED, "device is not paired"))?;
+
+    if hash_bearer_token(auth) != hash_bearer_token(&peer_cfg.device_token) {
+        return Err(mobile_api_err(
+            StatusCode::UNAUTHORIZED,
+            "invalid device token",
+        ));
+    }
+    Ok(peer_cfg)
+}
+
+async fn resolve_mobile_local_provider(
+    engine: &AetherEngine,
+    provider_id: i64,
+) -> Result<LocalFsProvider, Response> {
+    let (prov, plain_json) = engine
+        .store()
+        .get_provider_with_config(provider_id)
+        .await
+        .map_err(|_| mobile_api_err(StatusCode::NOT_FOUND, "provider not found"))?;
+    if prov.provider_kind != ProviderKind::Local {
+        return Err(mobile_api_err(
+            StatusCode::FORBIDDEN,
+            "mobile blob endpoint only exposes on-device local providers",
+        ));
+    }
+    let cfg: ProviderConfig = serde_json::from_slice(&plain_json)
+        .map_err(|e| mobile_api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    match cfg {
+        ProviderConfig::Local { root_dir } => Ok(LocalFsProvider::new(root_dir)),
+        _ => Err(mobile_api_err(
+            StatusCode::FORBIDDEN,
+            "provider is not a local directory",
+        )),
+    }
+}
+
+fn parse_mobile_range_header(headers: &HeaderMap, total_len: u64) -> Option<Range<u64>> {
+    let raw = headers.get(RANGE)?.to_str().ok()?;
+    let spec = raw.strip_prefix("bytes=")?;
+    let (start_s, end_s) = spec.split_once('-')?;
+    let start: u64 = start_s.trim().parse().ok()?;
+    if start >= total_len {
+        return None;
+    }
+    let end = if end_s.trim().is_empty() {
+        total_len
+    } else {
+        let inclusive: u64 = end_s.trim().parse().ok()?;
+        inclusive.saturating_add(1).min(total_len)
+    };
+    if end > start {
+        Some(start..end)
+    } else {
+        None
+    }
+}
+
+fn map_mobile_provider_err(err: ProviderError) -> Response {
+    match err {
+        ProviderError::NotFound(m) => mobile_api_err(StatusCode::NOT_FOUND, m),
+        ProviderError::InvalidConfig(m) => mobile_api_err(StatusCode::BAD_REQUEST, m),
+        ProviderError::Auth(m) => mobile_api_err(StatusCode::UNAUTHORIZED, m),
+        other => mobile_api_err(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+    }
+}
+
+async fn mobile_health_handler(State(state): State<MobilePeerState>) -> Json<PeerHealthResponse> {
+    let device_name = state
+        .engine
+        .store()
+        .load_peer_config()
+        .await
+        .ok()
+        .flatten()
+        .map(|p| p.device_name)
+        .unwrap_or_else(|| "Aether Android".to_owned());
+    Json(PeerHealthResponse {
+        ok: true,
+        app: "aether-os".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        desktop_name: device_name,
     })
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_aetheros_crypto_ErasureEngine_encodeShards<'local>(
-    env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    input_array: JByteArray<'local>,
-) -> jbyteArray {
-    let input = env.convert_byte_array(&input_array).expect("Failed to read byte array");
-    let rs = get_encoder();
+async fn mobile_sync_handler(
+    State(state): State<MobilePeerState>,
+    headers: HeaderMap,
+    Json(req): Json<PeerSyncRequest>,
+) -> Result<Json<PeerSyncResponse>, Response> {
+    let peer_cfg = authenticate_mobile_peer(&headers, &state.engine).await?;
+    let self_url = state.base_url();
 
-    let shard_size = (input.len() + DATA_SHARDS - 1) / DATA_SHARDS;
-    let padded_size = shard_size * DATA_SHARDS;
-    let mut padded = vec![0u8; padded_size];
-    padded[..input.len()].copy_from_slice(&input);
-
-    let mut shards: Vec<Vec<u8>> = Vec::with_capacity(TOTAL_SHARDS);
-    for i in 0..DATA_SHARDS {
-        shards.push(padded[i * shard_size..(i + 1) * shard_size].to_vec());
-    }
-    for _ in 0..PARITY_SHARDS {
-        shards.push(vec![0u8; shard_size]);
+    if let Some(enc) = req.encrypted_providers_b64.as_deref() {
+        let incoming_providers: Vec<SyncedProviderPayload> =
+            open_json_bundle(peer_cfg.device_token.as_bytes(), enc)
+                .map_err(|e| mobile_api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        apply_synced_providers(&state.engine, &incoming_providers, self_url.as_deref())
+            .await
+            .map_err(|e| mobile_api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     }
 
-    rs.encode(&mut shards).expect("Encoding failed");
+    state
+        .engine
+        .store()
+        .merge_catalog_snapshot(&req.catalog)
+        .await
+        .map_err(|e| mobile_api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let mut output = Vec::with_capacity(shard_size * TOTAL_SHARDS);
-    for shard in &shards {
-        output.extend_from_slice(shard);
-    }
+    let server_time = chrono::Utc::now().to_rfc3339();
+    let _ = state.engine.store().update_peer_last_sync(&server_time).await;
 
-    let output_array = env.byte_array_from_slice(&output).expect("Failed to create byte array");
-    output_array.into_raw()
-}
+    let outgoing_providers = build_mobile_export_providers(
+        &state.engine,
+        &peer_cfg.device_name,
+        &peer_cfg.device_token,
+        self_url.as_deref(),
+    )
+    .await
+    .map_err(|e| mobile_api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-#[no_mangle]
-pub extern "system" fn Java_com_aetheros_crypto_ErasureEngine_reconstructShards<'local>(
-    env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    present_shards_flat_array: JByteArray<'local>,
-    present_indices_array: JByteArray<'local>,
-    original_size: jni::sys::jint,
-) -> jbyteArray {
-    let present_shards_flat = env.convert_byte_array(&present_shards_flat_array).expect("Failed to read flat shards");
-    let present_indices = env.convert_byte_array(&present_indices_array).expect("Failed to read indices");
-    
-    if present_indices.len() != DATA_SHARDS {
-        panic!("Must provide exactly {} present shards", DATA_SHARDS);
-    }
-
-    let rs = get_encoder();
-    let shard_size = present_shards_flat.len() / DATA_SHARDS;
-
-    let mut shards: Vec<Option<Vec<u8>>> = vec![None; TOTAL_SHARDS];
-
-    for i in 0..DATA_SHARDS {
-        let idx = present_indices[i] as usize;
-        let offset = i * shard_size;
-        shards[idx] = Some(present_shards_flat[offset..offset + shard_size].to_vec());
-    }
-
-    rs.reconstruct(&mut shards).expect("Reconstruction failed");
-
-    let mut recovered = Vec::with_capacity(DATA_SHARDS * shard_size);
-    for i in 0..DATA_SHARDS {
-        recovered.extend_from_slice(
-            shards[i].as_ref().expect("Data shard still missing after reconstruct"),
-        );
-    }
-
-    recovered.truncate(original_size as usize);
-    let output_array = env.byte_array_from_slice(&recovered).expect("Failed to create byte array");
-    output_array.into_raw()
-}
-
-
-#[no_mangle]
-pub extern "system" fn Java_com_aetheros_crypto_ErasureEngine_deriveMasterKeyArgon2<'local>(
-    env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    password_array: JByteArray<'local>,
-    salt_array: JByteArray<'local>,
-) -> jbyteArray {
-    use argon2::{Argon2, Params};
-    
-    let password = env.convert_byte_array(&password_array).expect("Failed to read password");
-    let salt = env.convert_byte_array(&salt_array).expect("Failed to read salt");
-
-    let mut out = [0u8; 32];
-    let params = Params::new(65536, 3, 4, Some(32)).expect("Invalid Argon2 parameters");
-    
-    let argon2 = Argon2::new(
-        argon2::Algorithm::Argon2id,
-        argon2::Version::V0x13,
-        params,
+    let encrypted_providers_b64 = Some(
+        seal_json_bundle(peer_cfg.device_token.as_bytes(), &outgoing_providers)
+            .map_err(|e| mobile_api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
     );
-    
-    argon2.hash_password_into(&password, &salt, &mut out).expect("Argon2 derivation failed");
-    
-    let output_array = env.byte_array_from_slice(&out).expect("Failed to create output array");
-    output_array.into_raw()
+
+    let catalog = state
+        .engine
+        .store()
+        .export_catalog_snapshot()
+        .await
+        .map_err(|e| mobile_api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(PeerSyncResponse {
+        catalog,
+        encrypted_providers_b64,
+        server_time,
+    }))
+}
+
+async fn mobile_get_blob_handler(
+    State(state): State<MobilePeerState>,
+    headers: HeaderMap,
+    AxumPath((provider_id, shard_name)): AxumPath<(i64, String)>,
+) -> Result<Response, Response> {
+    let _peer = authenticate_mobile_peer(&headers, &state.engine).await?;
+    let local = resolve_mobile_local_provider(&state.engine, provider_id).await?;
+    let decoded_name = urlencoding::decode(&shard_name)
+        .map(|c| c.into_owned())
+        .unwrap_or(shard_name);
+    if decoded_name.is_empty()
+        || decoded_name.contains('/')
+        || decoded_name.contains('\\')
+        || decoded_name.contains("..")
+    {
+        return Err(mobile_api_err(StatusCode::BAD_REQUEST, "invalid shard name"));
+    }
+
+    let full_path = local.root_dir().join(&decoded_name);
+    let meta = tokio::fs::metadata(&full_path)
+        .await
+        .map_err(|_| mobile_api_err(StatusCode::NOT_FOUND, "shard not found"))?;
+    let total_len = meta.len();
+
+    let requested_range = parse_mobile_range_header(&headers, total_len);
+    let stream = local
+        .download_shard(&decoded_name, requested_range.clone(), CancellationToken::new())
+        .await
+        .map_err(map_mobile_provider_err)?;
+
+    let body = Body::from_stream(
+        stream.map(|res| res.map_err(|e| std::io::Error::other(e.to_string()))),
+    );
+
+    let mut resp = Response::builder();
+    if let Some(r) = requested_range {
+        let len = r.end.saturating_sub(r.start);
+        resp = resp
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(
+                CONTENT_RANGE,
+                format!("bytes {}-{}/{}", r.start, r.end - 1, total_len),
+            )
+            .header(CONTENT_LENGTH, len);
+    } else {
+        resp = resp.status(StatusCode::OK).header(CONTENT_LENGTH, total_len);
+    }
+
+    resp.header(ACCEPT_RANGES, HeaderValue::from_static("bytes"))
+        .header(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        )
+        .body(body)
+        .map_err(|e| mobile_api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+async fn mobile_put_blob_handler(
+    State(state): State<MobilePeerState>,
+    headers: HeaderMap,
+    AxumPath((provider_id, shard_name)): AxumPath<(i64, String)>,
+    body: Bytes,
+) -> Result<StatusCode, Response> {
+    let _peer = authenticate_mobile_peer(&headers, &state.engine).await?;
+    let local = resolve_mobile_local_provider(&state.engine, provider_id).await?;
+    let decoded_name = urlencoding::decode(&shard_name)
+        .map(|c| c.into_owned())
+        .unwrap_or(shard_name);
+    if decoded_name.is_empty()
+        || decoded_name.contains('/')
+        || decoded_name.contains('\\')
+        || decoded_name.contains("..")
+    {
+        return Err(mobile_api_err(StatusCode::BAD_REQUEST, "invalid shard name"));
+    }
+
+    let len = body.len() as u64;
+    let stream = bytes_to_stream(body, 256 * 1024);
+    local
+        .upload_shard(&decoded_name, len, stream, CancellationToken::new())
+        .await
+        .map_err(map_mobile_provider_err)?;
+    Ok(StatusCode::CREATED)
+}
+
+async fn mobile_delete_blob_handler(
+    State(state): State<MobilePeerState>,
+    headers: HeaderMap,
+    AxumPath((provider_id, shard_name)): AxumPath<(i64, String)>,
+) -> Result<StatusCode, Response> {
+    let _peer = authenticate_mobile_peer(&headers, &state.engine).await?;
+    let local = resolve_mobile_local_provider(&state.engine, provider_id).await?;
+    let decoded_name = urlencoding::decode(&shard_name)
+        .map(|c| c.into_owned())
+        .unwrap_or(shard_name);
+    if decoded_name.is_empty()
+        || decoded_name.contains('/')
+        || decoded_name.contains('\\')
+        || decoded_name.contains("..")
+    {
+        return Err(mobile_api_err(StatusCode::BAD_REQUEST, "invalid shard name"));
+    }
+
+    local
+        .delete_shard(&decoded_name)
+        .await
+        .map_err(map_mobile_provider_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn start_mobile_peer_server(
+    engine: AetherEngine,
+    peer_host: Arc<Mutex<Option<String>>>,
+    shutdown: CancellationToken,
+) -> u16 {
+    let bind_primary = SocketAddr::from(([0, 0, 0, 0], DEFAULT_MOBILE_PEER_PORT));
+    let listener = match TcpListener::bind(bind_primary).await {
+        Ok(l) => l,
+        Err(_) => match TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], 0))).await {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed to bind Android mobile peer server");
+                return 0;
+            }
+        },
+    };
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+    let state = MobilePeerState {
+        engine,
+        peer_port: port,
+        peer_host,
+    };
+    let app = Router::new()
+        .route("/peer/health", get(mobile_health_handler))
+        .route("/peer/sync", post(mobile_sync_handler))
+        .route(
+            "/peer/blobs/{provider_id}/{shard_name}",
+            get(mobile_get_blob_handler)
+                .put(mobile_put_blob_handler)
+                .delete(mobile_delete_blob_handler),
+        )
+        .with_state(state);
+
+    tokio::spawn(async move {
+        let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+            shutdown.cancelled().await;
+        });
+        if let Err(e) = server.await {
+            tracing::warn!(error = %e, "Android mobile peer server exited with error");
+        }
+    });
+    port
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeInit<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    db_path: JString<'local>,
+    default_local_root: JString<'local>,
+    wrapping_key: JByteArray<'local>,
+) -> jstring {
+    let res: Result<EngineInfoDto, String> = (|| {
+        let db = read_jstring(&mut env, &db_path, "dbPath")?;
+        let local_root = read_jstring(&mut env, &default_local_root, "defaultLocalRoot")?;
+        let key_vec = env
+            .convert_byte_array(&wrapping_key)
+            .map_err(|e| format!("failed to read wrapping key: {e}"))?;
+        let key32: [u8; 32] = key_vec
+            .try_into()
+            .map_err(|_| "wrapping key must be 32 bytes".to_owned())?;
+
+        let rt = runtime()?;
+        let mobile_peer_host = Arc::new(Mutex::new(None));
+        let (engine, shutdown, mobile_peer_port, info) = rt.block_on(async {
+            if let Some(parent) = Path::new(&db).parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+            let _ = tokio::fs::create_dir_all(&local_root).await;
+
+            let secrets = Arc::new(MemorySecretStore::from_bytes(key32));
+            let engine = AetherEngine::open(Path::new(&db), secrets)
+                .await
+                .map_err(|e| format!("open engine failed: {e}"))?;
+
+            let existing_providers = engine
+                .store()
+                .list_providers()
+                .await
+                .map_err(|e| e.to_string())?;
+            let is_paired = engine
+                .store()
+                .load_peer_config()
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some();
+
+            if existing_providers.is_empty() && !is_paired {
+                engine
+                    .add_provider(
+                        ProviderKind::Local,
+                        "On-device storage",
+                        &ProviderConfig::Local {
+                            root_dir: local_root.into(),
+                        },
+                    )
+                    .await
+                    .map_err(|e| format!("default provider init failed: {e}"))?;
+            }
+
+            let shutdown = CancellationToken::new();
+            let mobile_peer_port =
+                start_mobile_peer_server(engine.clone(), Arc::clone(&mobile_peer_host), shutdown.clone())
+                    .await;
+            let _worker = engine.spawn_worker_loop(shutdown.clone());
+            let _maint = engine.spawn_maintenance_loop(
+                Duration::from_secs(12 * 3600),
+                Duration::from_secs(24 * 3600),
+                shutdown.clone(),
+            );
+
+            let prov_count = engine
+                .store()
+                .list_providers()
+                .await
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let vol_count = engine
+                .store()
+                .list_volumes()
+                .await
+                .map(|v| v.len())
+                .unwrap_or(0);
+
+            Ok::<_, String>((
+                engine.clone(),
+                shutdown,
+                mobile_peer_port,
+                EngineInfoDto {
+                    db_path: db.clone(),
+                    crypto_version: "v3".into(),
+                    provider_count: prov_count,
+                    volume_count: vol_count,
+                    unlocked_count: engine.unlocked_volume_ids().len(),
+                },
+            ))
+        })?;
+
+        let mut guard = state_cell()
+            .lock()
+            .map_err(|_| "engine state lock poisoned".to_owned())?;
+        if let Some(prev) = guard.take() {
+            prev.shutdown.cancel();
+        }
+        *guard = Some(AndroidEngineState {
+            engine,
+            shutdown,
+            active_bridge: Arc::new(AsyncMutex::new(None)),
+            oauth_status: Arc::new(Mutex::new(OAuthStatusDto::default())),
+            db_path: info.db_path.clone(),
+            mobile_peer_port,
+            mobile_peer_host,
+        });
+
+        Ok(info)
+    })();
+
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeListVolumes<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let res: Result<Vec<VolumeDto>, String> = (|| {
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            let vols = engine
+                .store()
+                .list_volumes()
+                .await
+                .map_err(|e| e.to_string())?;
+            let unlocked = engine.unlocked_volume_ids();
+            Ok(vols
+                .into_iter()
+                .map(|v| {
+                    let is_open = unlocked.contains(&v.id);
+                    map_volume_dto(v, is_open)
+                })
+                .collect())
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeCreateVolume<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    name: JString<'local>,
+    description: JString<'local>,
+    kind: JString<'local>,
+    target_provider_id: jlong,
+    passphrase: JString<'local>,
+) -> jstring {
+    let res: Result<VolumeDto, String> = (|| {
+        let name = read_jstring(&mut env, &name, "name")?;
+        let description = read_jstring(&mut env, &description, "description")?;
+        let kind_str = read_jstring(&mut env, &kind, "kind")?;
+        let pass = read_jstring(&mut env, &passphrase, "passphrase")?;
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+
+        rt.block_on(async {
+            let providers = engine
+                .store()
+                .list_providers()
+                .await
+                .map_err(|e| e.to_string())?;
+            let is_single = kind_str.eq_ignore_ascii_case("single_cloud")
+                || kind_str.eq_ignore_ascii_case("enterprise");
+            let vol_kind = if is_single {
+                VolumeKind::Enterprise
+            } else {
+                VolumeKind::Standard
+            };
+            let target = if target_provider_id > 0 {
+                Some(target_provider_id)
+            } else if vol_kind == VolumeKind::Enterprise {
+                providers.first().map(|p| p.id)
+            } else {
+                None
+            };
+            if vol_kind == VolumeKind::Enterprise && target.is_none() {
+                return Err("Add or pair at least one storage provider first.".into());
+            }
+            let (k, m) = if vol_kind == VolumeKind::Enterprise {
+                (1u16, 0u16)
+            } else {
+                (10u16, 4u16)
+            };
+            let vol = engine
+                .create_volume(
+                    name.trim(),
+                    description.trim(),
+                    vol_kind,
+                    target,
+                    k,
+                    m,
+                    &SecretString::from(pass),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(map_volume_dto(vol, true))
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeUnlockVolume<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    volume_id: JString<'local>,
+    passphrase: JString<'local>,
+) -> jstring {
+    let res: Result<bool, String> = (|| {
+        let vid_str = read_jstring(&mut env, &volume_id, "volumeId")?;
+        let pass = read_jstring(&mut env, &passphrase, "passphrase")?;
+        let vid: VolumeId = vid_str
+            .parse()
+            .map_err(|e: aether_domain::DomainError| e.to_string())?;
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            engine
+                .unlock_volume(&vid, &SecretString::from(pass))
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(true)
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeLockVolume<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    volume_id: JString<'local>,
+) -> jstring {
+    let res: Result<bool, String> = (|| {
+        let vid_str = read_jstring(&mut env, &volume_id, "volumeId")?;
+        let vid: VolumeId = vid_str
+            .parse()
+            .map_err(|e: aether_domain::DomainError| e.to_string())?;
+        let (engine, bridge, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            if let Some(b) = bridge.lock().await.take() {
+                b.shutdown();
+            }
+            engine.lock_volume(&vid);
+            Ok(true)
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeLockAll<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let res: Result<bool, String> = (|| {
+        let (engine, bridge, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            if let Some(b) = bridge.lock().await.take() {
+                b.shutdown();
+            }
+            engine.lock_all_volumes();
+            Ok(true)
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeDeleteVolume<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    volume_id: JString<'local>,
+) -> jstring {
+    let res: Result<bool, String> = (|| {
+        let vid_str = read_jstring(&mut env, &volume_id, "volumeId")?;
+        let vid: VolumeId = vid_str
+            .parse()
+            .map_err(|e: aether_domain::DomainError| e.to_string())?;
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            engine
+                .delete_volume(&vid)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(true)
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeScrubVolume<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    volume_id: JString<'local>,
+) -> jstring {
+    let res: Result<usize, String> = (|| {
+        let vid_str = read_jstring(&mut env, &volume_id, "volumeId")?;
+        let vid: VolumeId = vid_str
+            .parse()
+            .map_err(|e: aether_domain::DomainError| e.to_string())?;
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            let queued = engine
+                .enqueue_scrub_volume(&vid)
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = engine.drain_jobs().await;
+            Ok(queued)
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeListProviders<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let res: Result<Vec<ProviderDto>, String> = (|| {
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            let list = engine
+                .store()
+                .list_providers()
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(list.into_iter().map(map_provider_dto).collect())
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeLinkLocalProvider<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    display_name: JString<'local>,
+    root_path: JString<'local>,
+) -> jstring {
+    let res: Result<ProviderDto, String> = (|| {
+        let display_name = read_jstring(&mut env, &display_name, "displayName")?;
+        let root_path = read_jstring(&mut env, &root_path, "rootPath")?;
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            let prov = engine
+                .add_provider(
+                    ProviderKind::Local,
+                    display_name.trim(),
+                    &ProviderConfig::Local {
+                        root_dir: root_path.trim().into(),
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(map_provider_dto(prov))
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeLinkS3Provider<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    display_name: JString<'local>,
+    kind: JString<'local>,
+    endpoint_url: JString<'local>,
+    region: JString<'local>,
+    bucket: JString<'local>,
+    access_key: JString<'local>,
+    secret_key: JString<'local>,
+    allow_http: jboolean,
+) -> jstring {
+    let res: Result<ProviderDto, String> = (|| {
+        let display_name = read_jstring(&mut env, &display_name, "displayName")?;
+        let kind_str = read_jstring(&mut env, &kind, "kind")?;
+        let endpoint = read_jstring(&mut env, &endpoint_url, "endpointUrl")?;
+        let region = read_jstring(&mut env, &region, "region")?;
+        let bucket = read_jstring(&mut env, &bucket, "bucket")?;
+        let access_key = read_jstring(&mut env, &access_key, "accessKey")?;
+        let secret_key = read_jstring(&mut env, &secret_key, "secretKey")?;
+        let pkind = match kind_str.to_ascii_lowercase().as_str() {
+            "r2" => ProviderKind::R2,
+            "b2" => ProviderKind::B2,
+            _ => ProviderKind::S3,
+        };
+        let ep = endpoint.trim().to_owned();
+        let cfg = ProviderConfig::S3 {
+            endpoint_url: if ep.is_empty() { None } else { Some(ep) },
+            region: region.trim().to_owned(),
+            bucket: bucket.trim().to_owned(),
+            access_key: access_key.trim().to_owned(),
+            secret_key: secret_key.trim().to_owned(),
+            allow_http: allow_http == JNI_TRUE,
+            kind: pkind,
+        };
+
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            let prov = engine
+                .add_provider(pkind, display_name.trim(), &cfg)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(map_provider_dto(prov))
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeStartOAuth<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    kind: JString<'local>,
+    client_id: JString<'local>,
+    client_secret: JString<'local>,
+) -> jstring {
+    let res: Result<OAuthStatusDto, String> = (|| {
+        let kind_str = read_jstring(&mut env, &kind, "kind")?;
+        let client_id = read_jstring(&mut env, &client_id, "clientId")?;
+        let client_secret = read_jstring(&mut env, &client_secret, "clientSecret")?;
+        let secret_opt = {
+            let s = client_secret.trim().to_owned();
+            if s.is_empty() { None } else { Some(s) }
+        };
+        let (oauth_kind, provider_kind, provider_name) =
+            if kind_str.eq_ignore_ascii_case("dropbox") {
+                (OAuthProviderKind::Dropbox, ProviderKind::Dropbox, "Dropbox")
+            } else {
+                (
+                    OAuthProviderKind::GoogleDrive,
+                    ProviderKind::Gdrive,
+                    "Google Drive",
+                )
+            };
+
+        let (engine, _, oauth_status, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            let handle = start_pkce_loopback(oauth_kind, client_id.trim())
+                .await
+                .map_err(|e| e.to_string())?;
+            let url = handle.authorize_url.clone();
+            let pending = OAuthStatusDto {
+                state: "pending".into(),
+                message: format!("Waiting for {provider_name} authorization"),
+                authorize_url: Some(url),
+            };
+            if let Ok(mut g) = oauth_status.lock() {
+                *g = pending.clone();
+            }
+
+            let status_c = Arc::clone(&oauth_status);
+            let cid = client_id.trim().to_owned();
+            tokio::spawn(async move {
+                let outcome = match handle.wait_for_code.await {
+                    Ok(code) => {
+                        match exchange_oauth_code(
+                            oauth_kind,
+                            &cid,
+                            secret_opt.as_deref(),
+                            &code,
+                            &handle.pkce.code_verifier,
+                            &handle.redirect_uri,
+                        )
+                        .await
+                        {
+                            Ok(cfg) => engine
+                                .add_provider(provider_kind, provider_name, &cfg)
+                                .await
+                                .map(|_| format!("Linked {provider_name}"))
+                                .map_err(|e| e.to_string()),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
+                    Err(e) => Err(e.to_string()),
+                };
+
+                if let Ok(mut g) = status_c.lock() {
+                    match outcome {
+                        Ok(msg) => {
+                            *g = OAuthStatusDto {
+                                state: "completed".into(),
+                                message: msg,
+                                authorize_url: None,
+                            };
+                        }
+                        Err(err) => {
+                            *g = OAuthStatusDto {
+                                state: "failed".into(),
+                                message: err,
+                                authorize_url: None,
+                            };
+                        }
+                    }
+                }
+            });
+
+            Ok(pending)
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativePollOAuthStatus<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let res: Result<OAuthStatusDto, String> = (|| {
+        let (_, _, oauth_status, _) = get_engine_snapshot()?;
+        let cur = oauth_status
+            .lock()
+            .map_err(|_| "oauth lock poisoned".to_owned())?
+            .clone();
+        Ok(cur)
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeProbeProviders<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let res: Result<Vec<ProviderDto>, String> = (|| {
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            let _ = engine
+                .check_all_providers_health()
+                .await
+                .map_err(|e| e.to_string())?;
+            let list = engine
+                .store()
+                .list_providers()
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(list.into_iter().map(map_provider_dto).collect())
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeUnlinkProvider<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    provider_id: jlong,
+) -> jstring {
+    let res: Result<bool, String> = (|| {
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            engine
+                .unlink_provider(provider_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(true)
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeListDirectory<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    volume_id: JString<'local>,
+    parent_id: jlong,
+) -> jstring {
+    let res: Result<DirectoryDto, String> = (|| {
+        let vid_str = read_jstring(&mut env, &volume_id, "volumeId")?;
+        let vid: VolumeId = vid_str
+            .parse()
+            .map_err(|e: aether_domain::DomainError| e.to_string())?;
+        let parent = if parent_id > 0 { Some(parent_id) } else { None };
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            let vol = engine
+                .store()
+                .get_volume(&vid)
+                .await
+                .map_err(|e| e.to_string())?;
+            let listing = engine
+                .list_directory(&vid, parent)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(DirectoryDto {
+                folders: listing
+                    .folders
+                    .into_iter()
+                    .map(|f| FolderDto {
+                        id: f.id,
+                        volume_id: f.volume_id.to_string(),
+                        parent_id: f.parent_id,
+                        name: f.name,
+                        created_at: f.created_at.to_rfc3339(),
+                    })
+                    .collect(),
+                files: listing
+                    .files
+                    .into_iter()
+                    .map(|f| FileDto {
+                        id: f.id,
+                        volume_id: f.volume_id.to_string(),
+                        volume_name: vol.name.clone(),
+                        folder_id: f.folder_id,
+                        name: f.name,
+                        size_bytes: f.size_bytes,
+                        mime_type: f.mime_type,
+                        has_thumbnail: f.thumbnail_ref.is_some(),
+                        created_at: f.created_at.to_rfc3339(),
+                        updated_at: f.updated_at.to_rfc3339(),
+                    })
+                    .collect(),
+            })
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeListRecentFiles<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    limit: jint,
+) -> jstring {
+    let res: Result<Vec<FileDto>, String> = (|| {
+        let max_items = usize::try_from(limit.max(1)).unwrap_or(12);
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            let vols = engine
+                .store()
+                .list_volumes()
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for v in vols {
+                if !engine.is_volume_unlocked(&v.id) {
+                    continue;
+                }
+                if let Ok(listing) = engine.list_directory(&v.id, None).await {
+                    for f in listing.files {
+                        out.push(FileDto {
+                            id: f.id,
+                            volume_id: f.volume_id.to_string(),
+                            volume_name: v.name.clone(),
+                            folder_id: f.folder_id,
+                            name: f.name,
+                            size_bytes: f.size_bytes,
+                            mime_type: f.mime_type,
+                            has_thumbnail: f.thumbnail_ref.is_some(),
+                            created_at: f.created_at.to_rfc3339(),
+                            updated_at: f.updated_at.to_rfc3339(),
+                        });
+                    }
+                }
+            }
+            out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            out.truncate(max_items);
+            Ok(out)
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeCreateFolder<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    volume_id: JString<'local>,
+    parent_id: jlong,
+    name: JString<'local>,
+) -> jstring {
+    let res: Result<FolderDto, String> = (|| {
+        let vid_str = read_jstring(&mut env, &volume_id, "volumeId")?;
+        let name = read_jstring(&mut env, &name, "name")?;
+        let vid: VolumeId = vid_str
+            .parse()
+            .map_err(|e: aether_domain::DomainError| e.to_string())?;
+        let parent = if parent_id > 0 { Some(parent_id) } else { None };
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            let f = engine
+                .create_folder(&vid, parent, name.trim())
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(FolderDto {
+                id: f.id,
+                volume_id: f.volume_id.to_string(),
+                parent_id: f.parent_id,
+                name: f.name,
+                created_at: f.created_at.to_rfc3339(),
+            })
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeDeleteFolder<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    folder_id: jlong,
+) -> jstring {
+    let res: Result<bool, String> = (|| {
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            engine
+                .delete_folder(folder_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(true)
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeDeleteFile<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    file_id: jlong,
+) -> jstring {
+    let res: Result<usize, String> = (|| {
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            engine
+                .delete_file(file_id)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeUploadFile<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    volume_id: JString<'local>,
+    parent_id: jlong,
+    local_path: JString<'local>,
+    mime_type: JString<'local>,
+) -> jstring {
+    let res: Result<FileDto, String> = (|| {
+        let vid_str = read_jstring(&mut env, &volume_id, "volumeId")?;
+        let local_path = read_jstring(&mut env, &local_path, "localPath")?;
+        let mime_type = read_jstring(&mut env, &mime_type, "mimeType")?;
+        let vid: VolumeId = vid_str
+            .parse()
+            .map_err(|e: aether_domain::DomainError| e.to_string())?;
+        let parent = if parent_id > 0 { Some(parent_id) } else { None };
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            let vol = engine
+                .store()
+                .get_volume(&vid)
+                .await
+                .map_err(|e| e.to_string())?;
+            let f = engine
+                .upload_file(
+                    &vid,
+                    parent,
+                    Path::new(&local_path),
+                    &mime_type,
+                    UploadOptions::default(),
+                    CancellationToken::new(),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(FileDto {
+                id: f.id,
+                volume_id: f.volume_id.to_string(),
+                volume_name: vol.name,
+                folder_id: f.folder_id,
+                name: f.name,
+                size_bytes: f.size_bytes,
+                mime_type: f.mime_type,
+                has_thumbnail: f.thumbnail_ref.is_some(),
+                created_at: f.created_at.to_rfc3339(),
+                updated_at: f.updated_at.to_rfc3339(),
+            })
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeDownloadFile<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    file_id: jlong,
+    dest_path: JString<'local>,
+) -> jstring {
+    let res: Result<bool, String> = (|| {
+        let dest = read_jstring(&mut env, &dest_path, "destPath")?;
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            engine
+                .download_file(file_id, Path::new(&dest), CancellationToken::new())
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(true)
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeLoadThumbnail<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    file_id: jlong,
+) -> jbyteArray {
+    let bytes_opt: Option<Vec<u8>> = (|| {
+        let (engine, _, _, _) = get_engine_snapshot().ok()?;
+        let rt = runtime().ok()?;
+        let res = rt.block_on(engine.load_decrypted_thumbnail(file_id)).ok()??;
+        Some(res.to_vec())
+    })();
+
+    match bytes_opt {
+        Some(bytes) if !bytes.is_empty() => match env.byte_array_from_slice(&bytes) {
+            Ok(arr) => arr.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        },
+        _ => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeOpenMediaStream<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    file_id: jlong,
+) -> jstring {
+    let res: Result<MediaStreamDto, String> = (|| {
+        let (engine, active_bridge, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            if let Some(prev) = active_bridge.lock().await.take() {
+                prev.shutdown();
+            }
+            let (stream, file, _meta) = engine
+                .open_seekable_stream(file_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            if file.size_bytes > 0 {
+                stream.read_range(0, 1).await.map_err(|e| {
+                    tracing::warn!(file_id, error = %e, "Failed to pre-warm video stream");
+                    format!("Failed to load video stream: {e}")
+                })?;
+            }
+            let mime = file.mime_type.clone();
+            let bridge = LocalRangeBridge::start(stream, mime.clone())
+                .await
+                .map_err(|e| e.to_string())?;
+            let url = bridge.url().to_owned();
+            *active_bridge.lock().await = Some(bridge);
+            Ok(MediaStreamDto {
+                url,
+                file_name: file.name,
+                mime_type: mime,
+                size_bytes: file.size_bytes,
+            })
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeCloseMediaStream<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let res: Result<bool, String> = (|| {
+        let (_, active_bridge, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            if let Some(prev) = active_bridge.lock().await.take() {
+                prev.shutdown();
+            }
+            Ok(true)
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeSnapshotActivity<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let res: Result<ActivityDto, String> = (|| {
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            let transfers: Vec<TransferDto> = engine
+                .subscribe_transfers()
+                .borrow()
+                .values()
+                .map(|t| TransferDto {
+                    transfer_id: t.transfer_id.to_string(),
+                    volume_id: t.volume_id.to_string(),
+                    name: t.name.clone(),
+                    kind: match t.kind {
+                        TransferKind::Upload => "upload".into(),
+                        TransferKind::Download => "download".into(),
+                    },
+                    stage: match t.stage {
+                        TransferStage::Queued => "queued".into(),
+                        TransferStage::Encrypting => "encrypting".into(),
+                        TransferStage::Transferring => "transferring".into(),
+                        TransferStage::Complete => "complete".into(),
+                        TransferStage::Error => "error".into(),
+                        TransferStage::Cancelled => "cancelled".into(),
+                    },
+                    total_bytes: t.total_bytes,
+                    completed_bytes: t.completed_bytes,
+                    error: t.error.clone(),
+                })
+                .collect();
+
+            let (counts, jobs) = engine
+                .job_status(40)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(ActivityDto {
+                transfers,
+                job_counts: JobCountsDto {
+                    queued: counts.queued,
+                    running: counts.running,
+                    completed: counts.completed,
+                    failed: counts.failed,
+                },
+                jobs: jobs
+                    .into_iter()
+                    .map(|j| JobDto {
+                        id: j.id,
+                        job_type: match j.job_type {
+                            JobType::DeleteShard => "delete_shard".into(),
+                            JobType::BackupShard => "backup_shard".into(),
+                            JobType::ScrubChunk => "scrub_chunk".into(),
+                            JobType::GcSweep => "gc_sweep".into(),
+                        },
+                        status: match j.status {
+                            JobStatus::Queued => "queued".into(),
+                            JobStatus::Running => "running".into(),
+                            JobStatus::Completed => "completed".into(),
+                            JobStatus::Failed => "failed".into(),
+                            JobStatus::Paused => "paused".into(),
+                        },
+                        attempts: j.attempts,
+                        max_attempts: j.max_attempts,
+                        last_error: j.last_error,
+                        created_at: j.created_at.to_rfc3339(),
+                    })
+                    .collect(),
+            })
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeDrainJobs<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let res: Result<usize, String> = (|| {
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async { engine.drain_jobs().await.map_err(|e| e.to_string()) })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeRetryFailedJobs<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let res: Result<u64, String> = (|| {
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async { engine.retry_failed_jobs().await.map_err(|e| e.to_string()) })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeRunGc<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let res: Result<usize, String> = (|| {
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            engine
+                .enqueue_gc_sweep(24)
+                .await
+                .map_err(|e| e.to_string())?;
+            engine.drain_jobs().await.map_err(|e| e.to_string())
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeSetMobilePeerHost<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    host: JString<'local>,
+) -> jstring {
+    let res: Result<bool, String> = (|| {
+        let host_str = read_jstring(&mut env, &host, "host")?;
+        set_mobile_peer_host(&host_str);
+        Ok(true)
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativePairWithDesktop<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    pairing_code: JString<'local>,
+    device_id: JString<'local>,
+    device_name: JString<'local>,
+) -> jstring {
+    let res: Result<PairResultDto, String> = (|| {
+        let raw_code = read_jstring(&mut env, &pairing_code, "pairingCode")?;
+        let device_id = read_jstring(&mut env, &device_id, "deviceId")?;
+        let device_name = read_jstring(&mut env, &device_name, "deviceName")?;
+
+        let payload = PairingPayload::parse(&raw_code).map_err(|e| e.to_string())?;
+        let peer_url = payload.url.trim_end_matches('/').to_owned();
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let self_base_url = get_mobile_peer_base_url();
+        let rt = runtime()?;
+
+        rt.block_on(async {
+            let client = PeerClient::new();
+            let (bundle, desktop_name) = client
+                .pair_with_desktop(&payload, device_id.trim(), device_name.trim())
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let device_token = bundle.device_token;
+            let now = chrono::Utc::now().to_rfc3339();
+            engine
+                .store()
+                .save_peer_config(&PeerConfigRecord {
+                    peer_url: peer_url.clone(),
+                    device_id: device_id.trim().to_owned(),
+                    device_name: device_name.trim().to_owned(),
+                    device_token: device_token.clone(),
+                    last_sync_at: Some(now),
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let providers_synced =
+                apply_synced_providers(&engine, &bundle.providers, self_base_url.as_deref()).await?;
+            let stats = engine
+                .store()
+                .merge_catalog_snapshot(&bundle.catalog)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            // Push Android's local storage provider + catalog immediately if our peer IP is known.
+            if self_base_url.is_some() {
+                if let Ok(local_snapshot) = engine.store().export_catalog_snapshot().await {
+                    if let Ok(mobile_providers) = build_mobile_export_providers(
+                        &engine,
+                        device_name.trim(),
+                        &device_token,
+                        self_base_url.as_deref(),
+                    )
+                    .await
+                    {
+                        let _ = client
+                            .sync_with_desktop(
+                                &peer_url,
+                                &device_token,
+                                local_snapshot,
+                                &mobile_providers,
+                            )
+                            .await;
+                    }
+                }
+            }
+
+            Ok(PairResultDto {
+                peer_url,
+                desktop_name,
+                providers_synced,
+                volumes_synced: stats.volumes_upserted,
+                files_synced: stats.files_upserted,
+            })
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeSyncWithDesktop<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let res: Result<SyncResultDto, String> = (|| {
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let self_base_url = get_mobile_peer_base_url();
+        let rt = runtime()?;
+        rt.block_on(async {
+            let peer_cfg = engine
+                .store()
+                .load_peer_config()
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Not paired with a Desktop peer yet".to_owned())?;
+
+            let local_snapshot = engine
+                .store()
+                .export_catalog_snapshot()
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let outgoing_providers = build_mobile_export_providers(
+                &engine,
+                &peer_cfg.device_name,
+                &peer_cfg.device_token,
+                self_base_url.as_deref(),
+            )
+            .await?;
+
+            let client = PeerClient::new();
+            let (sync_resp, remote_providers) = client
+                .sync_with_desktop(
+                    &peer_cfg.peer_url,
+                    &peer_cfg.device_token,
+                    local_snapshot,
+                    &outgoing_providers,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let providers_synced =
+                apply_synced_providers(&engine, &remote_providers, self_base_url.as_deref()).await?;
+            let stats = engine
+                .store()
+                .merge_catalog_snapshot(&sync_resp.catalog)
+                .await
+                .map_err(|e| e.to_string())?;
+            engine
+                .store()
+                .update_peer_last_sync(&sync_resp.server_time)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            Ok(SyncResultDto {
+                providers_synced,
+                volumes_upserted: stats.volumes_upserted,
+                folders_upserted: stats.folders_upserted,
+                files_upserted: stats.files_upserted,
+                tombstones_applied: stats.tombstones_applied,
+                server_time: sync_resp.server_time,
+            })
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeDesktopStatus<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let res: Result<DesktopStatusDto, String> = (|| {
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            let peer_opt = engine
+                .store()
+                .load_peer_config()
+                .await
+                .map_err(|e| e.to_string())?;
+            let Some(peer) = peer_opt else {
+                return Ok(DesktopStatusDto {
+                    paired: false,
+                    peer_url: None,
+                    device_name: None,
+                    last_sync_at: None,
+                    online: false,
+                    latency_ms: None,
+                });
+            };
+            let client = PeerClient::new();
+            let (online, latency_ms) = match client.check_health(&peer.peer_url).await {
+                Ok((_, ms)) => (true, Some(ms)),
+                Err(_) => (false, None),
+            };
+            Ok(DesktopStatusDto {
+                paired: true,
+                peer_url: Some(peer.peer_url),
+                device_name: Some(peer.device_name),
+                last_sync_at: peer.last_sync_at,
+                online,
+                latency_ms,
+            })
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeUnpairDesktop<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let res: Result<bool, String> = (|| {
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            engine
+                .store()
+                .clear_peer_config()
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(true)
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeEngineInfo<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let res: Result<EngineInfoDto, String> = (|| {
+        let (engine, _, _, db_path) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            let prov_count = engine
+                .store()
+                .list_providers()
+                .await
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let vol_count = engine
+                .store()
+                .list_volumes()
+                .await
+                .map(|v| v.len())
+                .unwrap_or(0);
+            Ok(EngineInfoDto {
+                db_path,
+                crypto_version: "v3".into(),
+                provider_count: prov_count,
+                volume_count: vol_count,
+                unlocked_count: engine.unlocked_volume_ids().len(),
+            })
+        })
+    })();
+    finish_json_result(&mut env, res)
 }

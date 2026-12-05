@@ -1,0 +1,17 @@
+[package]
+name = "aether-domain"
+description = "Canonical domain types, IDs, errors, and policy enums for Aether-OS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+serde_json.workspace = true

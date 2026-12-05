@@ -1,241 +1,414 @@
 package com.aetheros.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import android.net.Uri
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
+import androidx.compose.material.icons.automirrored.filled.ViewList
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.SwapVert
-import androidx.compose.material.icons.filled.VideoFile
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.window.Dialog
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.navigation.NavController
-import androidx.work.OneTimeWorkRequestBuilder
-import androidx.work.WorkManager
-import androidx.work.workDataOf
-import com.aetheros.ui.theme.AetherPrimary
-import com.aetheros.ui.theme.AetherSecondary
-import com.aetheros.worker.UploadWorker
-import java.util.UUID
+import com.aetheros.ui.components.CloudyCard
+import com.aetheros.ui.components.ConfirmDeleteDialog
 import com.aetheros.ui.components.PassphrasePrompt
-import com.aetheros.crypto.ErasureEngine
-import com.aetheros.crypto.CryptoUtils
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import com.aetheros.ui.components.StatusDot
+import com.aetheros.ui.theme.LocalAetherPalette
 
-data class AetherFile(val name: String, val size: String, val isVideo: Boolean)
-
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FileBrowserScreen(
     volumeId: String,
-    viewModel: FileBrowserViewModel = hiltViewModel(),
-    navController: NavController
+    navController: NavController,
+    viewModel: FileBrowserViewModel = hiltViewModel()
 ) {
+    val palette = LocalAetherPalette.current
     val context = LocalContext.current
+
+    val vaultName by viewModel.vaultName.collectAsState()
+    val vaultKind by viewModel.vaultKind.collectAsState()
+    val isUnlocked by viewModel.isUnlocked.collectAsState()
     val items by viewModel.items.collectAsState()
+    val thumbnails by viewModel.thumbnails.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
     val error by viewModel.error.collectAsState()
+    val banner by viewModel.statusBanner.collectAsState()
     val path by viewModel.path.collectAsState()
-    val volume by viewModel.volume.collectAsState()
-    
-    var pendingAction by remember { mutableStateOf<((ByteArray) -> Unit)?>(null) }
-    var promptTitle by remember { mutableStateOf("") }
-    var promptMessage by remember { mutableStateOf("") }
-    var isUnlocking by remember { mutableStateOf(false) }
-    val coroutineScope = rememberCoroutineScope()
+    val previewImage by viewModel.previewImage.collectAsState()
 
-    if (pendingAction != null && volume != null) {
-        PassphrasePrompt(
-            title = promptTitle,
-            message = promptMessage,
-            isLoading = isUnlocking,
-            onConfirm = { pass ->
-                isUnlocking = true
-                coroutineScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-                    val saltBytes = android.util.Base64.decode(volume!!.kdfSalt, android.util.Base64.DEFAULT)
-                    val masterKey = ErasureEngine.deriveMasterKeyArgon2(pass.toByteArray(Charsets.UTF_8), saltBytes)
-                    val fingerprint = CryptoUtils.generateFingerprint(masterKey)
-                    
-                    withContext(kotlinx.coroutines.Dispatchers.Main) {
-                        isUnlocking = false
-                        if (fingerprint == volume!!.masterKeyFingerprint) {
-                            pendingAction?.invoke(masterKey)
-                            pendingAction = null
-                        } else {
-                            android.widget.Toast.makeText(context, "Incorrect passphrase!", android.widget.Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                }
-            },
-            onCancel = { pendingAction = null }
-        )
+    var searchQuery by remember { mutableStateOf("") }
+    var gridView by remember { mutableStateOf(false) }
+    var showUnlockDialog by remember { mutableStateOf(false) }
+    var showNewFolderDialog by remember { mutableStateOf(false) }
+    var pendingExportFile by remember { mutableStateOf<AetherItem.File?>(null) }
+    var pendingDeleteItem by remember { mutableStateOf<AetherItem?>(null) }
+
+    LaunchedEffect(volumeId) {
+        viewModel.refreshLockState()
     }
 
     BackHandler(enabled = path.size > 1) {
         viewModel.navigateUp()
     }
 
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+    val uploadLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
         if (uri != null) {
-            promptTitle = "Upload File"
-            promptMessage = "Enter volume passphrase to encrypt and upload this file."
-            pendingAction = { masterKey: ByteArray ->
-                val workManager = WorkManager.getInstance(context)
-                val parentId = path.last().id?.toString()
-                val masterKeyB64 = android.util.Base64.encodeToString(masterKey, android.util.Base64.DEFAULT)
-                val inputData = workDataOf(
-                    "FILE_URI" to uri.toString(),
-                    "INODE_ID" to UUID.randomUUID().toString(),
-                    "VERSION_ID" to UUID.randomUUID().toString(),
-                    "PARENT_ID" to parentId,
-                    "MASTER_KEY" to masterKeyB64,
-                    "VOLUME_ID" to volumeId
-                )
-                val uploadRequest = OneTimeWorkRequestBuilder<UploadWorker>()
-                    .setInputData(inputData)
-                    .addTag("transfer")
-                    .build()
-                
-                workManager.enqueue(uploadRequest)
+            viewModel.uploadFile(uri)
+        }
+    }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("*/*")
+    ) { uri ->
+        val file = pendingExportFile
+        pendingExportFile = null
+        if (uri != null && file != null) {
+            viewModel.exportDecryptedFile(file, uri)
+        }
+    }
+
+    if (showUnlockDialog) {
+        PassphrasePrompt(
+            title = "Unlock \"$vaultName\"",
+            message = "Enter your passphrase to unlock this vault on this device.",
+            isLoading = isLoading,
+            errorMessage = error,
+            onConfirm = { pass ->
+                viewModel.unlockVault(pass)
+                showUnlockDialog = false
+            },
+            onCancel = { showUnlockDialog = false }
+        )
+    }
+
+    if (showNewFolderDialog) {
+        NewFolderDialog(
+            onCreate = { name ->
+                showNewFolderDialog = false
+                viewModel.createFolder(name)
+            },
+            onDismiss = { showNewFolderDialog = false }
+        )
+    }
+
+    pendingDeleteItem?.let { item ->
+        ConfirmDeleteDialog(
+            title = if (item is AetherItem.Folder) "Delete folder?" else "Delete file?",
+            message = "Remove \"${item.name}\" from this vault?",
+            confirmLabel = "Delete",
+            onConfirm = {
+                viewModel.deleteItem(item)
+                pendingDeleteItem = null
+            },
+            onDismiss = { pendingDeleteItem = null }
+        )
+    }
+
+    previewImage?.let { (fileName, bitmap) ->
+        Dialog(onDismissRequest = { viewModel.closeImagePreview() }) {
+            CloudyCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            fileName,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = palette.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = { viewModel.closeImagePreview() }) {
+                            Icon(Icons.Default.Close, contentDescription = "Close", tint = palette.fog)
+                        }
+                    }
+                    Image(
+                        bitmap = bitmap,
+                        contentDescription = fileName,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 380.dp)
+                            .clip(RoundedCornerShape(palette.cornerControl))
+                            .background(Color(0xFF0E1116))
+                    )
+                }
             }
         }
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        path.forEachIndexed { index, breadcrumb ->
-                            Text(
-                                text = breadcrumb.name,
-                                fontWeight = if (index == path.size - 1) FontWeight.Bold else FontWeight.Normal,
-                                color = if (index == path.size - 1) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.clickable { viewModel.navigateToBreadcrumbIndex(index) }
-                            )
-                            if (index < path.size - 1) {
-                                Text(" / ", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 4.dp))
-                            }
-                        }
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                    titleContentColor = MaterialTheme.colorScheme.onBackground
-                ),
-                actions = {
-                    IconButton(onClick = { navController.navigate("transfers") }) {
-                        Icon(Icons.Default.SwapVert, contentDescription = "Transfers")
-                    }
-                    IconButton(onClick = { navController.navigate("settings") }) {
-                        Icon(Icons.Default.Settings, contentDescription = "Settings")
-                    }
-                    IconButton(onClick = { viewModel.fetchFiles() }) {
-                        Icon(androidx.compose.material.icons.Icons.Default.Refresh, contentDescription = "Refresh")
-                    }
-                }
-            )
-        },
-        floatingActionButton = {
-            FloatingActionButton(
-                onClick = { launcher.launch("*/*") },
-                containerColor = AetherPrimary,
-                contentColor = Color.White
-            ) {
-                Text("+", modifier = Modifier.padding(horizontal = 16.dp), fontWeight = FontWeight.ExtraBold)
+    val filtered = remember(items, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        if (q.isEmpty()) items else items.filter { it.name.lowercase().contains(q) }
+    }
+
+    fun openFile(file: AetherItem.File) {
+        when {
+            file.isVideoOrAudio -> {
+                val encodedName = Uri.encode(file.name)
+                navController.navigate("video/${file.id}/$encodedName")
             }
-        },
-        containerColor = MaterialTheme.colorScheme.background
-    ) { padding ->
-        Box(modifier = Modifier.fillMaxSize().padding(padding)) {
-            if (isLoading && items.isEmpty()) {
-                CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
-            } else if (error != null && items.isEmpty()) {
-                Column(
-                    modifier = Modifier.align(Alignment.Center),
-                    horizontalAlignment = Alignment.CenterHorizontally
+            file.isImage -> viewModel.previewImageFile(context, file)
+            else -> {
+                pendingExportFile = file
+                exportLauncher.launch(file.name)
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(palette.canvas)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            IconButton(onClick = {
+                if (!viewModel.navigateUp()) navController.navigateUp()
+            }) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = palette.text)
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = vaultName,
+                    style = MaterialTheme.typography.titleLarge,
+                    color = palette.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                StatusDot(
+                    color = if (isUnlocked) palette.accent else palette.fog,
+                    label = if (isUnlocked) "$vaultKind, Unlocked" else "$vaultKind, Locked"
+                )
+            }
+            if (isUnlocked) {
+                IconButton(onClick = { gridView = !gridView }) {
+                    Icon(
+                        imageVector = if (gridView) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView,
+                        contentDescription = "Toggle layout",
+                        tint = palette.fog
+                    )
+                }
+                IconButton(onClick = { viewModel.loadItems() }) {
+                    Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = palette.fog)
+                }
+                IconButton(onClick = { viewModel.lockVault() }) {
+                    Icon(Icons.Default.LockOpen, contentDescription = "Lock vault", tint = palette.brass)
+                }
+            }
+        }
+
+        if (!banner.isNullOrBlank()) {
+            CloudyCard(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Failed to connect to node", color = MaterialTheme.colorScheme.error)
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Button(onClick = { viewModel.fetchFiles() }) {
-                        Text("Retry")
+                    Text(banner ?: "", style = MaterialTheme.typography.bodySmall, color = palette.text, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { viewModel.dismissBanner() }) {
+                        Text("OK", color = palette.accentText)
                     }
                 }
-            } else if (items.isEmpty()) {
-                Text("This folder is empty.", modifier = Modifier.align(Alignment.Center), color = MaterialTheme.colorScheme.onSurfaceVariant)
-            } else {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(horizontal = 16.dp),
+            }
+        }
+
+        if (!error.isNullOrBlank()) {
+            CloudyCard(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = error ?: "",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.danger,
+                    modifier = Modifier.padding(12.dp)
+                )
+            }
+        }
+
+        if (!isUnlocked) {
+            CloudyCard(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    item { Spacer(modifier = Modifier.height(8.dp)) }
-                    items(items) { item ->
-                        when (item) {
-                            is AetherItem.Folder -> FolderRow(item) {
-                                viewModel.navigateToFolder(item.id, item.name)
-                            }
-                            is AetherItem.File -> FileRow(item) {
-                                if (item.isVideo) {
-                                    promptTitle = "Stream Video"
-                                    promptMessage = "Enter volume passphrase to decrypt this video on the fly."
-                                    pendingAction = { masterKey: ByteArray ->
-                                        viewModel.setStreamContext(
-                                            file = item,
-                                            masterKey = masterKey,
-                                            kdfSalt = android.util.Base64.decode(volume?.kdfSalt ?: "", android.util.Base64.DEFAULT)
-                                        )
-                                        navController.navigate("video/${item.id}/${Uri.encode(item.name)}")
+                    Icon(Icons.Default.Lock, contentDescription = null, tint = palette.fog, modifier = Modifier.size(32.dp))
+                    Text(
+                        text = "Vault is locked. Unlock it to browse, stream, or upload files.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.fog
+                    )
+                    Button(
+                        onClick = { showUnlockDialog = true },
+                        shape = RoundedCornerShape(palette.cornerControl),
+                        colors = ButtonDefaults.buttonColors(containerColor = palette.primaryBtnBg, contentColor = palette.primaryBtnFg)
+                    ) {
+                        Text("Unlock vault")
+                    }
+                }
+            }
+        } else {
+            // Breadcrumbs
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                path.forEachIndexed { idx, crumb ->
+                    if (idx > 0) Text("/", color = palette.fog, style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        text = crumb.name,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = if (idx == path.lastIndex) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (idx == path.lastIndex) palette.text else palette.accentText,
+                        modifier = Modifier.clickable { viewModel.navigateToBreadcrumb(idx) }
+                    )
+                }
+            }
+
+            // Action strip
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = { uploadLauncher.launch(arrayOf("*/*")) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(palette.cornerControl),
+                    colors = ButtonDefaults.buttonColors(containerColor = palette.primaryBtnBg, contentColor = palette.primaryBtnFg)
+                ) {
+                    Icon(Icons.Default.Upload, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Upload file")
+                }
+                OutlinedButton(
+                    onClick = { showNewFolderDialog = true },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(palette.cornerControl),
+                    border = BorderStroke(1.dp, palette.border)
+                ) {
+                    Icon(Icons.Default.CreateNewFolder, contentDescription = null, modifier = Modifier.size(16.dp), tint = palette.text)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("New folder", color = palette.text)
+                }
+            }
+
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("Filter this folder...") },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = palette.fog) },
+                singleLine = true,
+                shape = RoundedCornerShape(palette.cornerControl),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            if (isLoading && items.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = palette.accent)
+                }
+            } else if (filtered.isEmpty()) {
+                CloudyCard(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "No files yet. Tap Upload file to encrypt and store files here.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.fog,
+                        modifier = Modifier.padding(24.dp)
+                    )
+                }
+            } else if (gridView) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    contentPadding = PaddingValues(bottom = 16.dp)
+                ) {
+                    items(filtered.chunked(2)) { pair ->
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            pair.forEach { item ->
+                                BrowserGridTile(
+                                    item = item,
+                                    thumbnail = (item as? AetherItem.File)?.let { thumbnails[it.id] },
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        when (item) {
+                                            is AetherItem.Folder -> viewModel.enterFolder(item)
+                                            is AetherItem.File -> openFile(item)
+                                        }
                                     }
-                                } else {
-                                    promptTitle = "Download File"
-                                    promptMessage = "Enter volume passphrase to decrypt and download ${item.name}."
-                                    pendingAction = { masterKey: ByteArray ->
-                                        val masterKeyB64 = android.util.Base64.encodeToString(masterKey, android.util.Base64.DEFAULT)
-                                        val request = OneTimeWorkRequestBuilder<com.aetheros.worker.DownloadWorker>()
-                                            .setInputData(workDataOf(
-                                                "FILE_ID" to item.id,
-                                                "MASTER_KEY" to masterKeyB64,
-                                                "VOLUME_ID" to volumeId
-                                            ))
-                                            .addTag("transfer")
-                                            .build()
-                                        WorkManager.getInstance(context).enqueue(request)
-                                        android.widget.Toast.makeText(context, "Downloading...", android.widget.Toast.LENGTH_SHORT).show()
-                                    }
-                                }
+                                )
                             }
+                            if (pair.size == 1) Spacer(modifier = Modifier.weight(1f))
                         }
                     }
-                    item { Spacer(modifier = Modifier.height(88.dp)) } // Padding for FAB
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(bottom = 16.dp)
+                ) {
+                    items(filtered, key = { "${it::class.simpleName}-${it.id}" }) { item ->
+                        BrowserListRow(
+                            item = item,
+                            thumbnail = (item as? AetherItem.File)?.let { thumbnails[it.id] },
+                            onClick = {
+                                when (item) {
+                                    is AetherItem.Folder -> viewModel.enterFolder(item)
+                                    is AetherItem.File -> openFile(item)
+                                }
+                            },
+                            onDownload = {
+                                if (item is AetherItem.File) {
+                                    pendingExportFile = item
+                                    exportLauncher.launch(item.name)
+                                }
+                            },
+                            onDelete = { pendingDeleteItem = item }
+                        )
+                    }
                 }
             }
         }
@@ -243,59 +416,165 @@ fun FileBrowserScreen(
 }
 
 @Composable
-fun FolderRow(folder: AetherItem.Folder, onClick: () -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha=0.3f))
-            .clickable(onClick = onClick)
-            .padding(16.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            modifier = Modifier
-                .size(48.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(AetherPrimary.copy(alpha = 0.1f)),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(Icons.Default.Folder, contentDescription = null, tint = AetherPrimary)
+private fun BrowserGridTile(
+    item: AetherItem,
+    thumbnail: ImageBitmap?,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val palette = LocalAetherPalette.current
+    CloudyCard(modifier = modifier, onClick = onClick) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(92.dp)
+                    .clip(RoundedCornerShape(palette.cornerControl))
+                    .background(palette.surfaceWell),
+                contentAlignment = Alignment.Center
+            ) {
+                if (thumbnail != null) {
+                    Image(
+                        bitmap = thumbnail,
+                        contentDescription = item.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    val icon = when (item) {
+                        is AetherItem.Folder -> Icons.Default.Folder
+                        is AetherItem.File -> when {
+                            item.isVideoOrAudio -> Icons.Default.PlayArrow
+                            item.isImage -> Icons.Default.Image
+                            else -> Icons.AutoMirrored.Filled.InsertDriveFile
+                        }
+                    }
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = palette.accentText,
+                        modifier = Modifier.size(30.dp)
+                    )
+                }
+            }
+            Text(
+                text = item.name,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = palette.text,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = if (item is AetherItem.File) item.size else "Folder",
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.fog
+            )
         }
-        Spacer(modifier = Modifier.width(16.dp))
-        Text(folder.name, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
     }
 }
 
 @Composable
-fun FileRow(file: AetherItem.File, onClick: () -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(MaterialTheme.colorScheme.surface)
-            .border(1.dp, MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(16.dp))
-            .clickable(onClick = onClick)
-            .padding(16.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            modifier = Modifier
-                .size(48.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(Brush.linearGradient(listOf(AetherPrimary.copy(alpha=0.2f), AetherSecondary.copy(alpha=0.2f)))),
-            contentAlignment = Alignment.Center
+private fun BrowserListRow(
+    item: AetherItem,
+    thumbnail: ImageBitmap?,
+    onClick: () -> Unit,
+    onDownload: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val palette = LocalAetherPalette.current
+    CloudyCard(modifier = Modifier.fillMaxWidth(), onClick = onClick) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Icon(
-                imageVector = if (file.isVideo) Icons.Default.VideoFile else Icons.AutoMirrored.Filled.InsertDriveFile,
-                contentDescription = null,
-                tint = AetherPrimary
-            )
-        }
-        Spacer(modifier = Modifier.width(16.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(file.name, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-            Text(file.size, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(palette.cornerControl))
+                    .background(palette.surfaceWell),
+                contentAlignment = Alignment.Center
+            ) {
+                if (thumbnail != null) {
+                    Image(
+                        bitmap = thumbnail,
+                        contentDescription = item.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    val icon = when (item) {
+                        is AetherItem.Folder -> Icons.Default.Folder
+                        is AetherItem.File -> when {
+                            item.isVideoOrAudio -> Icons.Default.PlayArrow
+                            item.isImage -> Icons.Default.Image
+                            else -> Icons.AutoMirrored.Filled.InsertDriveFile
+                        }
+                    }
+                    Icon(icon, contentDescription = null, tint = palette.accentText)
+                }
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = item.name,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = palette.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (item is AetherItem.File) item.size else "Folder",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.fog
+                )
+            }
+            if (item is AetherItem.File) {
+                IconButton(onClick = onDownload) {
+                    Icon(Icons.Default.Download, contentDescription = "Save copy", tint = palette.fog)
+                }
+            }
+            IconButton(onClick = onDelete) {
+                Icon(Icons.Default.DeleteOutline, contentDescription = "Delete", tint = palette.danger)
+            }
         }
     }
+}
+
+@Composable
+private fun NewFolderDialog(onCreate: (String) -> Unit, onDismiss: () -> Unit) {
+    val palette = LocalAetherPalette.current
+    var name by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.surface,
+        shape = RoundedCornerShape(palette.cornerCard),
+        title = { Text("New folder", style = MaterialTheme.typography.titleLarge, color = palette.text) },
+        text = {
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                label = { Text("Folder name") },
+                singleLine = true,
+                shape = RoundedCornerShape(palette.cornerControl),
+                modifier = Modifier.fillMaxWidth()
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = { onCreate(name) },
+                enabled = name.isNotBlank(),
+                shape = RoundedCornerShape(palette.cornerControl),
+                colors = ButtonDefaults.buttonColors(containerColor = palette.primaryBtnBg, contentColor = palette.primaryBtnFg)
+            ) {
+                Text("Create")
+            }
+        },
+        dismissButton = {
+            OutlinedButton(onClick = onDismiss, shape = RoundedCornerShape(palette.cornerControl)) {
+                Text("Cancel", color = palette.text)
+            }
+        }
+    )
 }

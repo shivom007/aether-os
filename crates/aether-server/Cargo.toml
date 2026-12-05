@@ -1,0 +1,45 @@
+[package]
+name = "aether-server"
+description = "Pure-Rust remote control plane API server for Aether-OS (OpenAPI v1 parity + v2 delta sync + relay mode)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aether-crypto.workspace = true
+aether-domain.workspace = true
+argon2.workspace = true
+axum.workspace = true
+base64.workspace = true
+bcrypt.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+clap.workspace = true
+hmac.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx = { workspace = true, features = ["postgres"] }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+reqwest = { workspace = true, features = ["multipart"] }
+tempfile.workspace = true
+
+[[bin]]
+name = "aether-server"
+path = "src/main.rs"

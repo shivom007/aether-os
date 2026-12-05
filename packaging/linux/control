@@ -1,0 +1,9 @@
+Package: aether-os-desktop
+Version: 0.1.0
+Section: utils
+Priority: optional
+Architecture: amd64
+Maintainer: Aether-OS Maintainers <security@aether-os.local>
+Description: Pure-Rust zero-knowledge multi-cloud encrypted desktop vault
+ Encrypted cloud workspace powered by Crypto v3, Leopard SIMD erasure coding,
+ native media playback, and localhost WebDAV VFS drive mounting.

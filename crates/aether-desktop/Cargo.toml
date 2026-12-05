@@ -1,0 +1,42 @@
+[package]
+name = "aether-desktop"
+description = "Native pure-Rust desktop binary entrypoint for Aether-OS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aether-domain.workspace = true
+aether-engine.workspace = true
+aether-media.workspace = true
+aether-providers.workspace = true
+aether-store.workspace = true
+aether-sync.workspace = true
+aether-ui.workspace = true
+aether-vfs.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+clap.workspace = true
+directories.workspace = true
+futures.workspace = true
+rand.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+urlencoding.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

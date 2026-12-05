@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Aether-OS
+Comment=Zero-Knowledge Multi-Cloud Encrypted Desktop Vault
+Exec=aether-desktop
+Terminal=false
+Categories=Utility;Security;FileTools;
+StartupWMClass=aether-desktop

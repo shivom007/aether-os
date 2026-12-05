@@ -1,0 +1,36 @@
+[package]
+name = "aether-media"
+description = "Pure-Rust zero-knowledge media engine: container probing, thumbnails, seekable encrypted streams, SSD read-ahead cache, Range bridge, and native playback"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aether-crypto.workspace = true
+aether-domain.workspace = true
+aes-gcm.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+futures.workspace = true
+image.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+symphonia.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rodio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

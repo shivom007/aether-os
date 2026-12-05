@@ -1,0 +1,8 @@
+{
+  "name": "aether-golden-vectors",
+  "private": true,
+  "type": "module",
+  "description": "Cross-implementation golden vector generator for aether-crypto (v1/v2/v3)",
+  "scripts": { "gen": "node gen-golden-vectors.mjs" },
+  "dependencies": { "@noble/hashes": "1.8.0" }
+}

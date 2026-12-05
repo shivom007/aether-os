@@ -2,49 +2,107 @@ package com.aetheros.ui.screens
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.aetheros.api.AetherApi
-import com.aetheros.api.ServerVolume
+import com.aetheros.data.VaultRepository
+import com.aetheros.nativebridge.DesktopStatus
+import com.aetheros.nativebridge.EngineInfo
+import com.aetheros.nativebridge.EngineProvider
+import com.aetheros.ui.theme.AccentPreset
+import com.aetheros.ui.theme.AppearanceRepository
+import com.aetheros.ui.theme.AppearanceSettings
+import com.aetheros.ui.theme.CornerPreset
+import com.aetheros.ui.theme.FontFamilyPreset
+import com.aetheros.ui.theme.FontSizePreset
+import com.aetheros.ui.theme.FontStylePreset
+import com.aetheros.ui.theme.FontWeightPreset
+import com.aetheros.ui.theme.ThemeMode
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
-data class ServerProvider(
-    val id: Long,
-    val provider: String,
-    val status: String
-)
-
 @HiltViewModel
 class SettingsViewModel @Inject constructor(
-    private val api: AetherApi
+    private val appearanceRepo: AppearanceRepository,
+    private val vaultRepository: VaultRepository
 ) : ViewModel() {
 
-    private val _volumes = MutableStateFlow<List<ServerVolume>>(emptyList())
-    val volumes: StateFlow<List<ServerVolume>> = _volumes
+    val appearance: StateFlow<AppearanceSettings> = appearanceRepo.settings
+    val providers: StateFlow<List<EngineProvider>> = vaultRepository.providers
+    val desktopStatus: StateFlow<DesktopStatus> = vaultRepository.desktopStatus
+    val engineInfo: StateFlow<EngineInfo> = vaultRepository.engineInfo
 
-    private val _providers = MutableStateFlow<List<ServerProvider>>(emptyList())
-    val providers: StateFlow<List<ServerProvider>> = _providers
+    private val _syncBusy = MutableStateFlow(false)
+    val syncBusy: StateFlow<Boolean> = _syncBusy
 
-    private val _isLoading = MutableStateFlow(true)
-    val isLoading: StateFlow<Boolean> = _isLoading
+    private val _syncMessage = MutableStateFlow<String?>(null)
+    val syncMessage: StateFlow<String?> = _syncMessage
+
+    private val _syncError = MutableStateFlow<String?>(null)
+    val syncError: StateFlow<String?> = _syncError
 
     init {
-        fetchData()
+        refresh()
     }
 
-    private fun fetchData() {
+    fun setTheme(mode: ThemeMode) = appearanceRepo.update { it.copy(theme = mode) }
+    fun setAccent(accent: AccentPreset) = appearanceRepo.update { it.copy(accent = accent) }
+    fun setFontFamily(family: FontFamilyPreset) = appearanceRepo.update { it.copy(fontFamily = family) }
+    fun setFontStyle(style: FontStylePreset) = appearanceRepo.update { it.copy(fontStyle = style) }
+    fun setFontWeight(weight: FontWeightPreset) = appearanceRepo.update { it.copy(fontWeight = weight) }
+    fun setFontSize(size: FontSizePreset) = appearanceRepo.update { it.copy(fontSize = size) }
+    fun setCorners(corners: CornerPreset) = appearanceRepo.update { it.copy(corners = corners) }
+    fun resetAppearance() = appearanceRepo.reset()
+
+    fun refresh() {
         viewModelScope.launch {
-            _isLoading.value = true
-            try {
-                _volumes.value = api.listVolumes()
-                _providers.value = api.listProviders()
-            } catch (e: Exception) {
-                // Handle error
-            } finally {
-                _isLoading.value = false
+            vaultRepository.refreshAll()
+        }
+    }
+
+    fun pairWithDesktop(pairingCode: String, onPaired: () -> Unit = {}) {
+        viewModelScope.launch {
+            _syncBusy.value = true
+            _syncError.value = null
+            _syncMessage.value = null
+            val res = vaultRepository.pairWithDesktop(pairingCode)
+            _syncBusy.value = false
+            res.onSuccess { pr ->
+                _syncMessage.value = "Paired with ${pr.desktopName} (${pr.providersSynced} providers, ${pr.volumesSynced} vaults)"
+                onPaired()
+            }.onFailure { err ->
+                _syncError.value = err.message ?: "Pairing failed"
             }
+        }
+    }
+
+    fun syncNow() {
+        viewModelScope.launch {
+            _syncBusy.value = true
+            _syncError.value = null
+            val res = vaultRepository.syncWithDesktop()
+            _syncBusy.value = false
+            res.onSuccess { sr ->
+                _syncMessage.value = "Synced (${sr.volumesUpserted} vaults, ${sr.filesUpserted} files)"
+            }.onFailure { err ->
+                _syncError.value = err.message ?: "Desktop unreachable over Tailscale"
+            }
+        }
+    }
+
+    fun unpairDesktop() {
+        viewModelScope.launch {
+            _syncBusy.value = true
+            vaultRepository.unpairDesktop()
+            _syncBusy.value = false
+            _syncMessage.value = "Desktop unpaired. Cloud links and vaults kept on this device."
+        }
+    }
+
+    fun lockAllVaults() {
+        viewModelScope.launch {
+            vaultRepository.lockAll()
+            _syncMessage.value = "All vaults locked"
         }
     }
 }

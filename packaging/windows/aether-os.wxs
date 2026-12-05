@@ -1,0 +1,39 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+      Name="Aether-OS Desktop"
+      Manufacturer="Aether-OS"
+      Version="$(var.ProductVersion)"
+      UpgradeCode="8A6B8F4C-42A1-4F90-914D-102B8A67F901"
+      Scope="perUser">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Aether-OS Desktop is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="AetherOS">
+        <Component Id="AetherDesktopExe" Guid="2F31F8D9-56A4-42F7-8C83-64E945B12A10">
+          <File Id="aether_desktop.exe" Source="$(var.DesktopExePath)" KeyPath="yes" />
+          <File Id="aether_cli.exe" Source="$(var.CliExePath)" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ProgramMenuDir" Name="Aether-OS">
+        <Component Id="StartMenuShortcut" Guid="D37D5211-C342-485A-A60E-E9C7AE331F22">
+          <Shortcut
+              Id="AetherDesktopShortcut"
+              Name="Aether-OS Desktop"
+              Target="[INSTALLFOLDER]aether-desktop.exe"
+              WorkingDirectory="INSTALLFOLDER" />
+          <RemoveFolder Id="ProgramMenuDir" On="uninstall" />
+          <RegistryValue Root="HKCU" Key="Software\AetherOS" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="MainApplication" Title="Aether-OS Desktop &amp; CLI" Level="1">
+      <ComponentRef Id="AetherDesktopExe" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>

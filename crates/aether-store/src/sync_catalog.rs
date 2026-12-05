@@ -1,0 +1,1326 @@
+//! Peer sync persistence, paired device registry, deletion tombstones, and
+//! deterministic two-way SQLite catalog snapshot export & merge.
+
+use std::collections::{HashMap, HashSet};
+
+use aether_domain::{ProviderKind, UserProvider};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use serde::{Deserialize, Serialize};
+use sqlx::{Row, Sqlite, Transaction};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::secrets::{open_provider_config, seal_provider_config};
+use crate::{now_rfc3339, provider_kind_str, AetherStore, StoreError};
+
+/// Summary record of a paired mobile/peer device stored on Desktop.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairedDeviceRecord {
+    /// Stable UUID assigned to the paired device.
+    pub device_id: String,
+    /// Human-readable device label (e.g. `"Pixel 9 Pro"`).
+    pub device_name: String,
+    /// RFC 3339 timestamp when paired.
+    pub created_at: String,
+    /// RFC 3339 timestamp of the last authenticated sync or blob request.
+    pub last_seen_at: Option<String>,
+    /// Whether this device has been revoked by the user.
+    pub revoked: bool,
+}
+
+/// Persisted Desktop peer connection stored on Android (or a client peer).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerConfigRecord {
+    /// Advertised peer base URL (e.g. `http://100.64.0.5:17443`).
+    pub peer_url: String,
+    /// Local client device UUID.
+    pub device_id: String,
+    /// Local client device name.
+    pub device_name: String,
+    /// Decrypted bearer device token.
+    pub device_token: String,
+    /// RFC 3339 timestamp of the last successful catalog sync.
+    pub last_sync_at: Option<String>,
+}
+
+/// Portable encrypted-catalog snapshot exchanged between Desktop and Android peers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CatalogSnapshot {
+    /// Snapshot wire version (`1`).
+    pub schema_version: u32,
+    /// RFC 3339 timestamp when exported.
+    pub exported_at: String,
+    /// Volumes metadata (only sealed `encrypted_meta`, salts, fingerprints).
+    pub volumes: Vec<SyncVolumeEntry>,
+    /// Folder hierarchy keyed by `uuid`.
+    pub folders: Vec<SyncFolderEntry>,
+    /// Logical files with versions, chunks, and provider-mapped shards.
+    pub files: Vec<SyncFileEntry>,
+    /// Deletion tombstones (`volume`, `folder`, `file`).
+    pub tombstones: Vec<SyncTombstoneEntry>,
+}
+
+/// Sync representation of a [`Volumes`](crate) row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncVolumeEntry {
+    /// Volume UUID.
+    pub id: String,
+    /// Display name (or sealed placeholder for v3).
+    pub name: String,
+    /// Description.
+    pub description: String,
+    /// Base64 SHA-256 fingerprint.
+    pub master_key_fingerprint: String,
+    /// Base64 KDF salt.
+    pub kdf_salt: String,
+    /// Crypto envelope version (`1`, `2`, `3`).
+    pub crypto_version: i64,
+    /// `"standard"` or `"enterprise"`.
+    pub volume_type: String,
+    /// Stable cross-device provider sync key (when Enterprise `1+0`).
+    pub target_provider_sync_key: Option<String>,
+    /// `K`.
+    pub default_data_shards: i64,
+    /// `M`.
+    pub default_parity_shards: i64,
+    /// Base64 v3 sealed volume metadata envelope.
+    pub encrypted_meta_b64: Option<String>,
+    /// Creation timestamp (RFC 3339).
+    pub created_at: String,
+    /// Mutation timestamp (RFC 3339).
+    pub updated_at: String,
+}
+
+/// Sync representation of a folder keyed by UUID.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncFolderEntry {
+    /// Stable folder UUID.
+    pub uuid: String,
+    /// Owning volume id.
+    pub volume_id: String,
+    /// Parent folder UUID (`None` = root).
+    pub parent_uuid: Option<String>,
+    /// Display name (or placeholder for v3).
+    pub name: String,
+    /// Base64 v3 sealed folder envelope.
+    pub encrypted_meta_b64: Option<String>,
+    /// Creation timestamp.
+    pub created_at: String,
+    /// Mutation timestamp.
+    pub updated_at: String,
+}
+
+/// Sync representation of a logical file plus versions, chunks, and shards.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncFileEntry {
+    /// Stable file UUID.
+    pub uuid: String,
+    /// Owning volume id.
+    pub volume_id: String,
+    /// Containing folder UUID (`None` = root).
+    pub folder_uuid: Option<String>,
+    /// Display name (or placeholder for v3).
+    pub name: String,
+    /// Plaintext byte size.
+    pub size_bytes: i64,
+    /// MIME type.
+    pub mime_type: String,
+    /// Thumbnail reference string.
+    pub thumbnail_ref: Option<String>,
+    /// Content fingerprint.
+    pub fingerprint: Option<String>,
+    /// Legacy plaintext JSON media metadata.
+    pub media_metadata: Option<String>,
+    /// Base64 v3 sealed `{ name, mime_type, media_metadata }` envelope.
+    pub encrypted_meta_b64: Option<String>,
+    /// Creation timestamp.
+    pub created_at: String,
+    /// Mutation timestamp.
+    pub updated_at: String,
+    /// File versions & chunk layouts.
+    pub versions: Vec<SyncFileVersionEntry>,
+}
+
+/// Sync representation of a `file_versions` row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncFileVersionEntry {
+    /// Monotonic version number.
+    pub version: i64,
+    /// Plaintext size in bytes.
+    pub size_bytes: i64,
+    /// Envelope version.
+    pub crypto_version: i64,
+    /// Base64 wrapped DEK.
+    pub wrapped_dek_b64: Option<String>,
+    /// Creation timestamp.
+    pub created_at: String,
+    /// Chunks in this version.
+    pub chunks: Vec<SyncChunkEntry>,
+}
+
+/// Sync representation of a `chunks` row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncChunkEntry {
+    /// Zero-based chunk index.
+    pub chunk_index: i64,
+    /// Configured chunk size.
+    pub chunk_size: i64,
+    /// Plaintext byte length.
+    pub plain_size: i64,
+    /// Encrypted byte length.
+    pub cipher_size: i64,
+    /// `K`.
+    pub data_shards: i64,
+    /// `M`.
+    pub parity_shards: i64,
+    /// Codec tag (`leopard_simd` or `vandermonde_legacy`).
+    pub rs_codec: String,
+    /// Shard placements referencing `provider_sync_key`.
+    pub shards: Vec<SyncShardEntry>,
+}
+
+/// Sync representation of a `shards` row using cross-device `provider_sync_key`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncShardEntry {
+    /// Shard ordinal (`0..K+M`).
+    pub shard_index: i64,
+    /// Stable cross-device provider sync key.
+    pub provider_sync_key: String,
+    /// Provider-assigned file key/id.
+    pub provider_file_id: String,
+    /// Base64 32-byte BLAKE3 digest.
+    pub blake3_hash_b64: Option<String>,
+    /// Shard status (`pending`, `healthy`, `missing`, `corrupted`).
+    pub status: String,
+    /// Creation timestamp.
+    pub created_at: String,
+    /// Update timestamp.
+    pub updated_at: String,
+}
+
+/// Sync tombstone marking an entity deletion across peers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncTombstoneEntry {
+    /// `"volume"`, `"folder"`, or `"file"`.
+    pub entity_type: String,
+    /// Volume id, folder UUID, or file UUID.
+    pub entity_uuid: String,
+    /// Deletion timestamp (RFC 3339).
+    pub deleted_at: String,
+}
+
+/// Counts returned after merging an incoming [`CatalogSnapshot`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CatalogMergeStats {
+    /// Volumes inserted or updated.
+    pub volumes_upserted: usize,
+    /// Folders inserted or updated.
+    pub folders_upserted: usize,
+    /// Files inserted or updated.
+    pub files_upserted: usize,
+    /// Entities deleted from incoming tombstones.
+    pub tombstones_applied: usize,
+}
+
+fn opt_b64_encode(bytes: Option<&[u8]>) -> Option<String> {
+    bytes.map(|b| B64.encode(b))
+}
+
+fn opt_b64_decode(s: Option<&str>) -> Result<Option<Vec<u8>>, StoreError> {
+    match s {
+        Some(raw) => B64
+            .decode(raw)
+            .map(Some)
+            .map_err(|e| StoreError::CorruptData(format!("invalid sync base64 blob: {e}"))),
+        None => Ok(None),
+    }
+}
+
+fn dt_is_newer(incoming: &str, existing: &str) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(incoming),
+        chrono::DateTime::parse_from_rfc3339(existing),
+    ) {
+        (Ok(a), Ok(b)) => a > b,
+        _ => incoming > existing,
+    }
+}
+
+impl AetherStore {
+    // ---------------------------------------------------------------------
+    // Paired device registry (used by Desktop Peer Server)
+    // ---------------------------------------------------------------------
+
+    /// Register or re-pair an authenticated peer device using SHA-256 hex `token_hash`.
+    pub async fn register_paired_device(
+        &self,
+        device_id: &str,
+        device_name: &str,
+        token_hash: &str,
+    ) -> Result<PairedDeviceRecord, StoreError> {
+        let now = now_rfc3339();
+        sqlx::query(
+            "INSERT INTO paired_devices (device_id, device_name, token_hash, created_at, last_seen_at, revoked)
+             VALUES (?, ?, ?, ?, ?, 0)
+             ON CONFLICT(device_id) DO UPDATE SET
+                 device_name = excluded.device_name,
+                 token_hash = excluded.token_hash,
+                 last_seen_at = excluded.last_seen_at,
+                 revoked = 0",
+        )
+        .bind(device_id)
+        .bind(device_name)
+        .bind(token_hash)
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        Ok(PairedDeviceRecord {
+            device_id: device_id.to_owned(),
+            device_name: device_name.to_owned(),
+            created_at: now.clone(),
+            last_seen_at: Some(now),
+            revoked: false,
+        })
+    }
+
+    /// Verify a bearer token SHA-256 hash against active (non-revoked) paired devices.
+    pub async fn verify_paired_device_token(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<PairedDeviceRecord>, StoreError> {
+        let row = sqlx::query(
+            "SELECT device_id, device_name, created_at, last_seen_at, revoked
+             FROM paired_devices
+             WHERE token_hash = ? AND revoked = 0",
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(r) => {
+                let revoked_int: i64 = r.try_get("revoked")?;
+                Ok(Some(PairedDeviceRecord {
+                    device_id: r.try_get("device_id")?,
+                    device_name: r.try_get("device_name")?,
+                    created_at: r.try_get("created_at")?,
+                    last_seen_at: r.try_get("last_seen_at")?,
+                    revoked: revoked_int != 0,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Update `last_seen_at` for an active paired device.
+    pub async fn touch_paired_device(&self, device_id: &str) -> Result<(), StoreError> {
+        let now = now_rfc3339();
+        sqlx::query("UPDATE paired_devices SET last_seen_at = ? WHERE device_id = ?")
+            .bind(&now)
+            .bind(device_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// List all paired devices (newest first).
+    pub async fn list_paired_devices(&self) -> Result<Vec<PairedDeviceRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT device_id, device_name, created_at, last_seen_at, revoked
+             FROM paired_devices
+             ORDER BY created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let revoked_int: i64 = r.try_get("revoked")?;
+            out.push(PairedDeviceRecord {
+                device_id: r.try_get("device_id")?,
+                device_name: r.try_get("device_name")?,
+                created_at: r.try_get("created_at")?,
+                last_seen_at: r.try_get("last_seen_at")?,
+                revoked: revoked_int != 0,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Revoke a paired device so future requests using its token are rejected.
+    pub async fn revoke_paired_device(&self, device_id: &str) -> Result<(), StoreError> {
+        sqlx::query("UPDATE paired_devices SET revoked = 1 WHERE device_id = ?")
+            .bind(device_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------------
+    // Android / client peer_config persistence
+    // ---------------------------------------------------------------------
+
+    /// Persist the paired Desktop URL and sealed bearer token on the client device.
+    pub async fn save_peer_config(&self, cfg: &PeerConfigRecord) -> Result<(), StoreError> {
+        let sealed = seal_provider_config(self.wrapping_key(), cfg.device_token.as_bytes())?;
+        sqlx::query(
+            "INSERT INTO peer_config (id, peer_url, device_id, device_name, encrypted_token, last_sync_at)
+             VALUES (1, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+                 peer_url = excluded.peer_url,
+                 device_id = excluded.device_id,
+                 device_name = excluded.device_name,
+                 encrypted_token = excluded.encrypted_token,
+                 last_sync_at = excluded.last_sync_at",
+        )
+        .bind(&cfg.peer_url)
+        .bind(&cfg.device_id)
+        .bind(&cfg.device_name)
+        .bind(sealed)
+        .bind(&cfg.last_sync_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Load the persisted Desktop peer connection, if paired.
+    pub async fn load_peer_config(&self) -> Result<Option<PeerConfigRecord>, StoreError> {
+        let row = sqlx::query(
+            "SELECT peer_url, device_id, device_name, encrypted_token, last_sync_at
+             FROM peer_config
+             WHERE id = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let sealed: Vec<u8> = r.try_get("encrypted_token")?;
+        let token_bytes = open_provider_config(self.wrapping_key(), &sealed)?;
+        let device_token = String::from_utf8(token_bytes.to_vec())
+            .map_err(|e| StoreError::CorruptData(format!("invalid peer token utf8: {e}")))?;
+        Ok(Some(PeerConfigRecord {
+            peer_url: r.try_get("peer_url")?,
+            device_id: r.try_get("device_id")?,
+            device_name: r.try_get("device_name")?,
+            device_token,
+            last_sync_at: r.try_get("last_sync_at")?,
+        }))
+    }
+
+    /// Update `last_sync_at` on `peer_config`.
+    pub async fn update_peer_last_sync(&self, timestamp: &str) -> Result<(), StoreError> {
+        sqlx::query("UPDATE peer_config SET last_sync_at = ? WHERE id = 1")
+            .bind(timestamp)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Clear `peer_config` (unpair client from Desktop).
+    pub async fn clear_peer_config(&self) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM peer_config WHERE id = 1")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------------
+    // Provider sync keys & synced provider upsert
+    // ---------------------------------------------------------------------
+
+    /// Ensure every row in `user_providers` has a stable non-null `sync_key` and return `id -> sync_key`.
+    pub async fn ensure_provider_sync_keys(&self) -> Result<HashMap<i64, String>, StoreError> {
+        let rows = sqlx::query("SELECT id, sync_key FROM user_providers ORDER BY id ASC")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut map = HashMap::with_capacity(rows.len());
+        for r in rows {
+            let id: i64 = r.try_get("id")?;
+            let existing: Option<String> = r.try_get("sync_key")?;
+            let key = match existing.filter(|s| !s.is_empty()) {
+                Some(k) => k,
+                None => {
+                    let generated = Uuid::new_v4().to_string();
+                    sqlx::query("UPDATE user_providers SET sync_key = ? WHERE id = ?")
+                        .bind(&generated)
+                        .bind(id)
+                        .execute(&self.pool)
+                        .await?;
+                    generated
+                }
+            };
+            map.insert(id, key);
+        }
+        Ok(map)
+    }
+
+    /// Export all local providers paired with their stable `sync_key` and decrypted config JSON.
+    pub async fn export_providers_with_sync_keys(
+        &self,
+    ) -> Result<Vec<(UserProvider, String, Zeroizing<Vec<u8>>)>, StoreError> {
+        let sync_map = self.ensure_provider_sync_keys().await?;
+        let providers = self.list_providers().await?;
+        let mut out = Vec::with_capacity(providers.len());
+        for p in providers {
+            let sync_key = sync_map
+                .get(&p.id)
+                .cloned()
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            let plain = open_provider_config(self.wrapping_key(), &p.encrypted_config)?;
+            out.push((p, sync_key, plain));
+        }
+        Ok(out)
+    }
+
+    /// Insert or update a synced provider keyed by its stable `sync_key`.
+    pub async fn upsert_synced_provider(
+        &self,
+        sync_key: &str,
+        kind: ProviderKind,
+        display_name: &str,
+        config_json: &[u8],
+    ) -> Result<i64, StoreError> {
+        let sealed = seal_provider_config(self.wrapping_key(), config_json)?;
+        let now = now_rfc3339();
+        let existing_id: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM user_providers WHERE sync_key = ?")
+                .bind(sync_key)
+                .fetch_optional(&self.pool)
+                .await?;
+        if let Some(id) = existing_id {
+            sqlx::query(
+                "UPDATE user_providers
+                 SET provider_kind = ?, display_name = ?, encrypted_config = ?, updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(provider_kind_str(kind))
+            .bind(display_name)
+            .bind(sealed)
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+            Ok(id)
+        } else {
+            let res = sqlx::query(
+                "INSERT INTO user_providers (
+                    provider_kind, display_name, encrypted_config, status,
+                    ewma_latency_ms, last_checked_at, created_at, updated_at, sync_key
+                 ) VALUES (?, ?, ?, 'unknown', NULL, NULL, ?, ?, ?)",
+            )
+            .bind(provider_kind_str(kind))
+            .bind(display_name)
+            .bind(sealed)
+            .bind(&now)
+            .bind(&now)
+            .bind(sync_key)
+            .execute(&self.pool)
+            .await?;
+            Ok(res.last_insert_rowid())
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Full encrypted catalog snapshot export & transactional merge
+    // ---------------------------------------------------------------------
+
+    /// Export all encrypted catalog metadata, chunk/shard pointers, and tombstones.
+    pub async fn export_catalog_snapshot(&self) -> Result<CatalogSnapshot, StoreError> {
+        let provider_keys = self.ensure_provider_sync_keys().await?;
+
+        let volume_rows = sqlx::query("SELECT * FROM volumes ORDER BY created_at ASC")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut volumes = Vec::with_capacity(volume_rows.len());
+        for r in volume_rows {
+            let target_id: Option<i64> = r.try_get("target_provider_id")?;
+            let meta: Option<Vec<u8>> = r.try_get("encrypted_meta")?;
+            volumes.push(SyncVolumeEntry {
+                id: r.try_get("id")?,
+                name: r.try_get("name")?,
+                description: r.try_get("description")?,
+                master_key_fingerprint: r.try_get("master_key_fingerprint")?,
+                kdf_salt: r.try_get("kdf_salt")?,
+                crypto_version: r.try_get("crypto_version")?,
+                volume_type: r.try_get("volume_type")?,
+                target_provider_sync_key: target_id.and_then(|id| provider_keys.get(&id).cloned()),
+                default_data_shards: r.try_get("default_data_shards")?,
+                default_parity_shards: r.try_get("default_parity_shards")?,
+                encrypted_meta_b64: opt_b64_encode(meta.as_deref()),
+                created_at: r.try_get("created_at")?,
+                updated_at: r.try_get("updated_at")?,
+            });
+        }
+
+        let folder_rows = sqlx::query("SELECT * FROM folders ORDER BY id ASC")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut folder_id_to_uuid = HashMap::with_capacity(folder_rows.len());
+        for r in &folder_rows {
+            let id: i64 = r.try_get("id")?;
+            let uuid: String = r.try_get("uuid")?;
+            folder_id_to_uuid.insert(id, uuid);
+        }
+        let mut folders = Vec::with_capacity(folder_rows.len());
+        for r in folder_rows {
+            let parent_id: Option<i64> = r.try_get("parent_id")?;
+            let meta: Option<Vec<u8>> = r.try_get("encrypted_meta")?;
+            folders.push(SyncFolderEntry {
+                uuid: r.try_get("uuid")?,
+                volume_id: r.try_get("volume_id")?,
+                parent_uuid: parent_id.and_then(|pid| folder_id_to_uuid.get(&pid).cloned()),
+                name: r.try_get("name")?,
+                encrypted_meta_b64: opt_b64_encode(meta.as_deref()),
+                created_at: r.try_get("created_at")?,
+                updated_at: r.try_get("updated_at")?,
+            });
+        }
+
+        let file_rows = sqlx::query("SELECT * FROM files ORDER BY id ASC")
+            .fetch_all(&self.pool)
+            .await?;
+        let version_rows =
+            sqlx::query("SELECT * FROM file_versions ORDER BY file_id ASC, version ASC")
+                .fetch_all(&self.pool)
+                .await?;
+        let chunk_rows =
+            sqlx::query("SELECT * FROM chunks ORDER BY file_version_id ASC, chunk_index ASC")
+                .fetch_all(&self.pool)
+                .await?;
+        let shard_rows =
+            sqlx::query("SELECT * FROM shards ORDER BY chunk_id ASC, shard_index ASC")
+                .fetch_all(&self.pool)
+                .await?;
+
+        let mut shards_by_chunk: HashMap<i64, Vec<SyncShardEntry>> = HashMap::new();
+        for r in shard_rows {
+            let chunk_id: i64 = r.try_get("chunk_id")?;
+            let provider_id: i64 = r.try_get("provider_id")?;
+            let Some(provider_sync_key) = provider_keys.get(&provider_id).cloned() else {
+                continue;
+            };
+            let hash: Option<Vec<u8>> = r.try_get("blake3_hash")?;
+            shards_by_chunk.entry(chunk_id).or_default().push(SyncShardEntry {
+                shard_index: r.try_get("shard_index")?,
+                provider_sync_key,
+                provider_file_id: r.try_get("provider_file_id")?,
+                blake3_hash_b64: opt_b64_encode(hash.as_deref()),
+                status: r.try_get("status")?,
+                created_at: r.try_get("created_at")?,
+                updated_at: r.try_get("updated_at")?,
+            });
+        }
+
+        let mut chunks_by_version: HashMap<i64, Vec<SyncChunkEntry>> = HashMap::new();
+        for r in chunk_rows {
+            let chunk_id: i64 = r.try_get("id")?;
+            let file_version_id: i64 = r.try_get("file_version_id")?;
+            chunks_by_version
+                .entry(file_version_id)
+                .or_default()
+                .push(SyncChunkEntry {
+                    chunk_index: r.try_get("chunk_index")?,
+                    chunk_size: r.try_get("chunk_size")?,
+                    plain_size: r.try_get("plain_size")?,
+                    cipher_size: r.try_get("cipher_size")?,
+                    data_shards: r.try_get("data_shards")?,
+                    parity_shards: r.try_get("parity_shards")?,
+                    rs_codec: r.try_get("rs_codec")?,
+                    shards: shards_by_chunk.remove(&chunk_id).unwrap_or_default(),
+                });
+        }
+
+        let mut versions_by_file: HashMap<i64, Vec<SyncFileVersionEntry>> = HashMap::new();
+        for r in version_rows {
+            let version_id: i64 = r.try_get("id")?;
+            let file_id: i64 = r.try_get("file_id")?;
+            let wrapped_dek: Option<Vec<u8>> = r.try_get("wrapped_dek")?;
+            versions_by_file
+                .entry(file_id)
+                .or_default()
+                .push(SyncFileVersionEntry {
+                    version: r.try_get("version")?,
+                    size_bytes: r.try_get("size_bytes")?,
+                    crypto_version: r.try_get("crypto_version")?,
+                    wrapped_dek_b64: opt_b64_encode(wrapped_dek.as_deref()),
+                    created_at: r.try_get("created_at")?,
+                    chunks: chunks_by_version.remove(&version_id).unwrap_or_default(),
+                });
+        }
+
+        let mut files = Vec::with_capacity(file_rows.len());
+        for r in file_rows {
+            let file_id: i64 = r.try_get("id")?;
+            let folder_id: Option<i64> = r.try_get("folder_id")?;
+            let meta: Option<Vec<u8>> = r.try_get("encrypted_meta")?;
+            files.push(SyncFileEntry {
+                uuid: r.try_get("uuid")?,
+                volume_id: r.try_get("volume_id")?,
+                folder_uuid: folder_id.and_then(|fid| folder_id_to_uuid.get(&fid).cloned()),
+                name: r.try_get("name")?,
+                size_bytes: r.try_get("size_bytes")?,
+                mime_type: r.try_get("mime_type")?,
+                thumbnail_ref: r.try_get("thumbnail_ref")?,
+                fingerprint: r.try_get("fingerprint")?,
+                media_metadata: r.try_get("media_metadata")?,
+                encrypted_meta_b64: opt_b64_encode(meta.as_deref()),
+                created_at: r.try_get("created_at")?,
+                updated_at: r.try_get("updated_at")?,
+                versions: versions_by_file.remove(&file_id).unwrap_or_default(),
+            });
+        }
+
+        let tomb_rows = sqlx::query(
+            "SELECT entity_type, entity_uuid, deleted_at FROM sync_tombstones ORDER BY deleted_at ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut tombstones = Vec::with_capacity(tomb_rows.len());
+        for r in tomb_rows {
+            tombstones.push(SyncTombstoneEntry {
+                entity_type: r.try_get("entity_type")?,
+                entity_uuid: r.try_get("entity_uuid")?,
+                deleted_at: r.try_get("deleted_at")?,
+            });
+        }
+
+        Ok(CatalogSnapshot {
+            schema_version: 1,
+            exported_at: now_rfc3339(),
+            volumes,
+            folders,
+            files,
+            tombstones,
+        })
+    }
+
+    /// Merge an incoming [`CatalogSnapshot`] idempotently inside a single SQLite transaction.
+    pub async fn merge_catalog_snapshot(
+        &self,
+        snapshot: &CatalogSnapshot,
+    ) -> Result<CatalogMergeStats, StoreError> {
+        let mut stats = CatalogMergeStats::default();
+        let provider_sync_to_id: HashMap<String, i64> = self
+            .ensure_provider_sync_keys()
+            .await?
+            .into_iter()
+            .map(|(id, k)| (k, id))
+            .collect();
+
+        let mut tx = self.pool.begin().await?;
+
+        // 1. Merge incoming tombstones and remove locally superseded entities.
+        for t in &snapshot.tombstones {
+            let existing: Option<String> = sqlx::query_scalar(
+                "SELECT deleted_at FROM sync_tombstones WHERE entity_type = ? AND entity_uuid = ?",
+            )
+            .bind(&t.entity_type)
+            .bind(&t.entity_uuid)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            if existing
+                .as_deref()
+                .map(|cur| dt_is_newer(&t.deleted_at, cur))
+                .unwrap_or(true)
+            {
+                sqlx::query(
+                    "INSERT INTO sync_tombstones (entity_type, entity_uuid, deleted_at)
+                     VALUES (?, ?, ?)
+                     ON CONFLICT(entity_type, entity_uuid) DO UPDATE SET deleted_at = excluded.deleted_at",
+                )
+                .bind(&t.entity_type)
+                .bind(&t.entity_uuid)
+                .bind(&t.deleted_at)
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            match t.entity_type.as_str() {
+                "file" => {
+                    let row = sqlx::query("SELECT id, updated_at FROM files WHERE uuid = ?")
+                        .bind(&t.entity_uuid)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                    if let Some(r) = row {
+                        let updated: String = r.try_get("updated_at")?;
+                        if !dt_is_newer(&updated, &t.deleted_at) {
+                            let id: i64 = r.try_get("id")?;
+                            sqlx::query("DELETE FROM files WHERE id = ?")
+                                .bind(id)
+                                .execute(&mut *tx)
+                                .await?;
+                            stats.tombstones_applied += 1;
+                        }
+                    }
+                }
+                "folder" => {
+                    let row = sqlx::query("SELECT id, updated_at FROM folders WHERE uuid = ?")
+                        .bind(&t.entity_uuid)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                    if let Some(r) = row {
+                        let updated: String = r.try_get("updated_at")?;
+                        if !dt_is_newer(&updated, &t.deleted_at) {
+                            let id: i64 = r.try_get("id")?;
+                            let deleted = delete_folder_subtree_tx(&mut tx, id).await?;
+                            if deleted {
+                                stats.tombstones_applied += 1;
+                            }
+                        }
+                    }
+                }
+                "volume" => {
+                    let row = sqlx::query("SELECT updated_at FROM volumes WHERE id = ?")
+                        .bind(&t.entity_uuid)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                    if let Some(r) = row {
+                        let updated: String = r.try_get("updated_at")?;
+                        if !dt_is_newer(&updated, &t.deleted_at) {
+                            sqlx::query("DELETE FROM files WHERE volume_id = ?")
+                                .bind(&t.entity_uuid)
+                                .execute(&mut *tx)
+                                .await?;
+                            sqlx::query("UPDATE folders SET parent_id = NULL WHERE volume_id = ?")
+                                .bind(&t.entity_uuid)
+                                .execute(&mut *tx)
+                                .await?;
+                            sqlx::query("DELETE FROM folders WHERE volume_id = ?")
+                                .bind(&t.entity_uuid)
+                                .execute(&mut *tx)
+                                .await?;
+                            sqlx::query("DELETE FROM volumes WHERE id = ?")
+                                .bind(&t.entity_uuid)
+                                .execute(&mut *tx)
+                                .await?;
+                            stats.tombstones_applied += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Load full tombstone lookup map after merging tombstones.
+        let tomb_rows =
+            sqlx::query("SELECT entity_type, entity_uuid, deleted_at FROM sync_tombstones")
+                .fetch_all(&mut *tx)
+                .await?;
+        let mut tombstones_map: HashMap<(String, String), String> = HashMap::new();
+        for r in tomb_rows {
+            let et: String = r.try_get("entity_type")?;
+            let eu: String = r.try_get("entity_uuid")?;
+            let da: String = r.try_get("deleted_at")?;
+            tombstones_map.insert((et, eu), da);
+        }
+
+        // 2. Merge volumes.
+        for v in &snapshot.volumes {
+            if let Some(del_at) = tombstones_map.get(&("volume".into(), v.id.clone())) {
+                if !dt_is_newer(&v.updated_at, del_at) {
+                    continue;
+                }
+            }
+            let target_provider_id = v
+                .target_provider_sync_key
+                .as_deref()
+                .and_then(|k| provider_sync_to_id.get(k).copied());
+            let meta_bytes = opt_b64_decode(v.encrypted_meta_b64.as_deref())?;
+
+            let existing = sqlx::query("SELECT updated_at, target_provider_id FROM volumes WHERE id = ?")
+                .bind(&v.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+
+            match existing {
+                Some(r) => {
+                    let cur_updated: String = r.try_get("updated_at")?;
+                    let cur_target: Option<i64> = r.try_get("target_provider_id")?;
+                    if dt_is_newer(&v.updated_at, &cur_updated)
+                        || (cur_target.is_none() && target_provider_id.is_some())
+                    {
+                        sqlx::query(
+                            "UPDATE volumes
+                             SET name = ?, description = ?, target_provider_id = COALESCE(?, target_provider_id),
+                                 encrypted_meta = ?, updated_at = ?
+                             WHERE id = ?",
+                        )
+                        .bind(&v.name)
+                        .bind(&v.description)
+                        .bind(target_provider_id)
+                        .bind(&meta_bytes)
+                        .bind(&v.updated_at)
+                        .bind(&v.id)
+                        .execute(&mut *tx)
+                        .await?;
+                        stats.volumes_upserted += 1;
+                    }
+                }
+                None => {
+                    sqlx::query(
+                        "INSERT INTO volumes (
+                            id, name, description, master_key_fingerprint, kdf_salt,
+                            crypto_version, volume_type, target_provider_id,
+                            default_data_shards, default_parity_shards, encrypted_meta,
+                            created_at, updated_at
+                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(&v.id)
+                    .bind(&v.name)
+                    .bind(&v.description)
+                    .bind(&v.master_key_fingerprint)
+                    .bind(&v.kdf_salt)
+                    .bind(v.crypto_version)
+                    .bind(&v.volume_type)
+                    .bind(target_provider_id)
+                    .bind(v.default_data_shards)
+                    .bind(v.default_parity_shards)
+                    .bind(&meta_bytes)
+                    .bind(&v.created_at)
+                    .bind(&v.updated_at)
+                    .execute(&mut *tx)
+                    .await?;
+                    stats.volumes_upserted += 1;
+                }
+            }
+        }
+
+        // Cache existing folder UUID -> local id.
+        let mut folder_uuid_to_id: HashMap<String, i64> = HashMap::new();
+        for r in sqlx::query("SELECT id, uuid FROM folders")
+            .fetch_all(&mut *tx)
+            .await?
+        {
+            folder_uuid_to_id.insert(r.try_get("uuid")?, r.try_get("id")?);
+        }
+
+        // 3. Merge folders in topological waves (parents first).
+        let mut pending_folders: Vec<&SyncFolderEntry> = snapshot.folders.iter().collect();
+        let mut merged_uuids: HashSet<String> = HashSet::new();
+        loop {
+            let mut progressed = false;
+            let mut next_pending = Vec::new();
+            for f in pending_folders {
+                if let Some(del_at) = tombstones_map.get(&("folder".into(), f.uuid.clone())) {
+                    if !dt_is_newer(&f.updated_at, del_at) {
+                        continue;
+                    }
+                }
+                let parent_id = match &f.parent_uuid {
+                    Some(pu) => match folder_uuid_to_id.get(pu) {
+                        Some(pid) => Some(*pid),
+                        None => {
+                            next_pending.push(f);
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
+                // Skip orphaned folder if volume doesn't exist locally.
+                let vol_exists: Option<String> =
+                    sqlx::query_scalar("SELECT id FROM volumes WHERE id = ?")
+                        .bind(&f.volume_id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                if vol_exists.is_none() {
+                    continue;
+                }
+
+                let meta_bytes = opt_b64_decode(f.encrypted_meta_b64.as_deref())?;
+                if let Some(&existing_id) = folder_uuid_to_id.get(&f.uuid) {
+                    let cur_updated: String =
+                        sqlx::query_scalar("SELECT updated_at FROM folders WHERE id = ?")
+                            .bind(existing_id)
+                            .fetch_one(&mut *tx)
+                            .await?;
+                    if dt_is_newer(&f.updated_at, &cur_updated) {
+                        sqlx::query(
+                            "UPDATE folders SET parent_id = ?, name = ?, encrypted_meta = ?, updated_at = ?
+                             WHERE id = ?",
+                        )
+                        .bind(parent_id)
+                        .bind(&f.name)
+                        .bind(&meta_bytes)
+                        .bind(&f.updated_at)
+                        .bind(existing_id)
+                        .execute(&mut *tx)
+                        .await?;
+                        stats.folders_upserted += 1;
+                    }
+                } else {
+                    let res = sqlx::query(
+                        "INSERT INTO folders (uuid, volume_id, parent_id, name, encrypted_meta, created_at, updated_at)
+                         VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(&f.uuid)
+                    .bind(&f.volume_id)
+                    .bind(parent_id)
+                    .bind(&f.name)
+                    .bind(&meta_bytes)
+                    .bind(&f.created_at)
+                    .bind(&f.updated_at)
+                    .execute(&mut *tx)
+                    .await?;
+                    folder_uuid_to_id.insert(f.uuid.clone(), res.last_insert_rowid());
+                    stats.folders_upserted += 1;
+                }
+                merged_uuids.insert(f.uuid.clone());
+                progressed = true;
+            }
+            pending_folders = next_pending;
+            if pending_folders.is_empty() || !progressed {
+                break;
+            }
+        }
+
+        // 4. Merge files, file_versions, chunks, and shards.
+        for file in &snapshot.files {
+            if let Some(del_at) = tombstones_map.get(&("file".into(), file.uuid.clone())) {
+                if !dt_is_newer(&file.updated_at, del_at) {
+                    continue;
+                }
+            }
+            let vol_exists: Option<String> =
+                sqlx::query_scalar("SELECT id FROM volumes WHERE id = ?")
+                    .bind(&file.volume_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if vol_exists.is_none() {
+                continue;
+            }
+
+            let folder_id = file
+                .folder_uuid
+                .as_deref()
+                .and_then(|u| folder_uuid_to_id.get(u).copied());
+            let meta_bytes = opt_b64_decode(file.encrypted_meta_b64.as_deref())?;
+
+            let existing_file =
+                sqlx::query("SELECT id, updated_at FROM files WHERE uuid = ?")
+                    .bind(&file.uuid)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+
+            let file_id = match existing_file {
+                Some(r) => {
+                    let fid: i64 = r.try_get("id")?;
+                    let cur_updated: String = r.try_get("updated_at")?;
+                    if dt_is_newer(&file.updated_at, &cur_updated) {
+                        sqlx::query(
+                            "UPDATE files
+                             SET folder_id = ?, name = ?, size_bytes = ?, mime_type = ?,
+                                 thumbnail_ref = ?, fingerprint = ?, media_metadata = ?,
+                                 encrypted_meta = ?, updated_at = ?
+                             WHERE id = ?",
+                        )
+                        .bind(folder_id)
+                        .bind(&file.name)
+                        .bind(file.size_bytes)
+                        .bind(&file.mime_type)
+                        .bind(&file.thumbnail_ref)
+                        .bind(&file.fingerprint)
+                        .bind(&file.media_metadata)
+                        .bind(&meta_bytes)
+                        .bind(&file.updated_at)
+                        .bind(fid)
+                        .execute(&mut *tx)
+                        .await?;
+                        stats.files_upserted += 1;
+                    }
+                    fid
+                }
+                None => {
+                    let res = sqlx::query(
+                        "INSERT INTO files (
+                            uuid, volume_id, folder_id, name, size_bytes, mime_type,
+                            thumbnail_ref, fingerprint, media_metadata, encrypted_meta,
+                            created_at, updated_at
+                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(&file.uuid)
+                    .bind(&file.volume_id)
+                    .bind(folder_id)
+                    .bind(&file.name)
+                    .bind(file.size_bytes)
+                    .bind(&file.mime_type)
+                    .bind(&file.thumbnail_ref)
+                    .bind(&file.fingerprint)
+                    .bind(&file.media_metadata)
+                    .bind(&meta_bytes)
+                    .bind(&file.created_at)
+                    .bind(&file.updated_at)
+                    .execute(&mut *tx)
+                    .await?;
+                    stats.files_upserted += 1;
+                    res.last_insert_rowid()
+                }
+            };
+
+            for ver in &file.versions {
+                let dek = opt_b64_decode(ver.wrapped_dek_b64.as_deref())?;
+                let existing_ver: Option<i64> = sqlx::query_scalar(
+                    "SELECT id FROM file_versions WHERE file_id = ? AND version = ?",
+                )
+                .bind(file_id)
+                .bind(ver.version)
+                .fetch_optional(&mut *tx)
+                .await?;
+
+                let version_id = match existing_ver {
+                    Some(vid) => vid,
+                    None => sqlx::query(
+                        "INSERT INTO file_versions (file_id, version, size_bytes, crypto_version, wrapped_dek, created_at)
+                         VALUES (?, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(file_id)
+                    .bind(ver.version)
+                    .bind(ver.size_bytes)
+                    .bind(ver.crypto_version)
+                    .bind(&dek)
+                    .bind(&ver.created_at)
+                    .execute(&mut *tx)
+                    .await?
+                    .last_insert_rowid(),
+                };
+
+                for chunk in &ver.chunks {
+                    let existing_chunk: Option<i64> = sqlx::query_scalar(
+                        "SELECT id FROM chunks WHERE file_version_id = ? AND chunk_index = ?",
+                    )
+                    .bind(version_id)
+                    .bind(chunk.chunk_index)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+
+                    let chunk_id = match existing_chunk {
+                        Some(cid) => cid,
+                        None => sqlx::query(
+                            "INSERT INTO chunks (
+                                file_version_id, chunk_index, chunk_size, plain_size,
+                                cipher_size, data_shards, parity_shards, rs_codec
+                             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        )
+                        .bind(version_id)
+                        .bind(chunk.chunk_index)
+                        .bind(chunk.chunk_size)
+                        .bind(chunk.plain_size)
+                        .bind(chunk.cipher_size)
+                        .bind(chunk.data_shards)
+                        .bind(chunk.parity_shards)
+                        .bind(&chunk.rs_codec)
+                        .execute(&mut *tx)
+                        .await?
+                        .last_insert_rowid(),
+                    };
+
+                    for shard in &chunk.shards {
+                        let Some(&local_provider_id) =
+                            provider_sync_to_id.get(&shard.provider_sync_key)
+                        else {
+                            continue;
+                        };
+                        let blake3_hash = opt_b64_decode(shard.blake3_hash_b64.as_deref())?;
+                        let existing_shard: Option<i64> = sqlx::query_scalar(
+                            "SELECT id FROM shards WHERE chunk_id = ? AND shard_index = ?",
+                        )
+                        .bind(chunk_id)
+                        .bind(shard.shard_index)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+
+                        if let Some(sid) = existing_shard {
+                            sqlx::query(
+                                "UPDATE shards
+                                 SET provider_id = ?, provider_file_id = ?, blake3_hash = ?,
+                                     status = ?, updated_at = ?
+                                 WHERE id = ?",
+                            )
+                            .bind(local_provider_id)
+                            .bind(&shard.provider_file_id)
+                            .bind(&blake3_hash)
+                            .bind(&shard.status)
+                            .bind(&shard.updated_at)
+                            .bind(sid)
+                            .execute(&mut *tx)
+                            .await?;
+                        } else {
+                            sqlx::query(
+                                "INSERT INTO shards (
+                                    chunk_id, shard_index, provider_id, provider_file_id,
+                                    blake3_hash, status, created_at, updated_at
+                                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            )
+                            .bind(chunk_id)
+                            .bind(shard.shard_index)
+                            .bind(local_provider_id)
+                            .bind(&shard.provider_file_id)
+                            .bind(&blake3_hash)
+                            .bind(&shard.status)
+                            .bind(&shard.created_at)
+                            .bind(&shard.updated_at)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
+                    }
+                }
+            }
+        }
+
+        tx.commit().await?;
+        Ok(stats)
+    }
+}
+
+async fn delete_folder_subtree_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    folder_id: i64,
+) -> Result<bool, StoreError> {
+    let children: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM folders WHERE parent_id = ?")
+            .bind(folder_id)
+            .fetch_all(&mut **tx)
+            .await?;
+    for child in children {
+        Box::pin(delete_folder_subtree_tx(tx, child)).await?;
+    }
+    sqlx::query("DELETE FROM files WHERE folder_id = ?")
+        .bind(folder_id)
+        .execute(&mut **tx)
+        .await?;
+    let res = sqlx::query("DELETE FROM folders WHERE id = ?")
+        .bind(folder_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use aether_domain::{CryptoVersion, FileUuid, RsCodec, VolumeId, VolumeKind};
+
+    use super::*;
+    use crate::{AllocateChunkInput, CreateVolumeInput, MemorySecretStore, RegisterFileInput};
+
+    fn mem_store() -> Arc<MemorySecretStore> {
+        Arc::new(MemorySecretStore::from_bytes([0x55u8; 32]))
+    }
+
+    #[tokio::test]
+    async fn catalog_two_way_merge_and_tombstone_propagation() {
+        let desktop = AetherStore::open_in_memory(mem_store()).await.unwrap();
+        let android = AetherStore::open_in_memory(mem_store()).await.unwrap();
+
+        let p_desk = desktop
+            .create_provider(ProviderKind::Local, "PC Disk", br#"{"type":"local","root_dir":"/pc"}"#)
+            .await
+            .unwrap();
+        let desk_sync_key = desktop
+            .ensure_provider_sync_keys()
+            .await
+            .unwrap()
+            .get(&p_desk.id)
+            .cloned()
+            .unwrap();
+
+        // Simulate QR pairing transferring provider sync_key onto Android as RemotePeer.
+        android
+            .upsert_synced_provider(
+                &desk_sync_key,
+                ProviderKind::Peer,
+                "PC Disk",
+                br#"{"type":"remote_peer","base_url":"http://100.64.0.2:17443","remote_provider_id":1,"auth_token":"tok"}"#,
+            )
+            .await
+            .unwrap();
+
+        let vol_id = VolumeId::new();
+        desktop
+            .create_volume(CreateVolumeInput {
+                id: vol_id.clone(),
+                name: "Shared".into(),
+                description: String::new(),
+                master_key_fingerprint: "fp".into(),
+                kdf_salt: "c2FsdA==".into(),
+                crypto_version: CryptoVersion::V3,
+                volume_kind: VolumeKind::Enterprise,
+                target_provider_id: Some(p_desk.id),
+                default_data_shards: 1,
+                default_parity_shards: 0,
+                encrypted_meta: Some(vec![1, 2, 3]),
+            })
+            .await
+            .unwrap();
+
+        let folder = desktop
+            .create_folder(&vol_id, None, "Docs", Some(b"meta"))
+            .await
+            .unwrap();
+
+        let reg = desktop
+            .register_file(RegisterFileInput {
+                uuid: FileUuid::new(),
+                volume_id: vol_id.clone(),
+                folder_id: Some(folder.id),
+                name: "report.pdf".into(),
+                size_bytes: 512,
+                mime_type: "application/pdf".into(),
+                thumbnail_ref: None,
+                fingerprint: None,
+                media_metadata: None,
+                encrypted_meta: Some(vec![4, 5, 6]),
+                crypto_version: CryptoVersion::V3,
+                wrapped_dek: Some(vec![7; 48]),
+            })
+            .await
+            .unwrap();
+
+        let alloc = desktop
+            .allocate_chunk_and_shards(AllocateChunkInput {
+                file_version_id: reg.version.id,
+                chunk_index: 0,
+                chunk_size: 1024,
+                plain_size: 512,
+                cipher_size: 528,
+                data_shards: 1,
+                parity_shards: 0,
+                rs_codec: RsCodec::LeopardSimd,
+                provider_ids: vec![p_desk.id],
+            })
+            .await
+            .unwrap();
+        desktop
+            .mark_shard_healthy(alloc.shards[0].id, "shard_0.bin".into(), Some([0x22; 32]))
+            .await
+            .unwrap();
+
+        // Export from Desktop -> Merge into Android
+        let snap1 = desktop.export_catalog_snapshot().await.unwrap();
+        let stats1 = android.merge_catalog_snapshot(&snap1).await.unwrap();
+        assert_eq!(stats1.volumes_upserted, 1);
+        assert_eq!(stats1.folders_upserted, 1);
+        assert_eq!(stats1.files_upserted, 1);
+
+        let android_vols = android.list_volumes().await.unwrap();
+        assert_eq!(android_vols.len(), 1);
+        let android_listing = android.list_directory(&vol_id, None).await.unwrap();
+        assert_eq!(android_listing.folders.len(), 1);
+        let android_sub = android
+            .list_directory(&vol_id, Some(android_listing.folders[0].id))
+            .await
+            .unwrap();
+        assert_eq!(android_sub.files.len(), 1);
+
+        // Delete file on Android, export Android -> Merge into Desktop
+        android
+            .delete_file_transactional(android_sub.files[0].id)
+            .await
+            .unwrap();
+        let snap2 = android.export_catalog_snapshot().await.unwrap();
+        let stats2 = desktop.merge_catalog_snapshot(&snap2).await.unwrap();
+        assert_eq!(stats2.tombstones_applied, 1);
+        assert!(desktop.get_file_details(reg.file.id).await.is_err());
+    }
+}

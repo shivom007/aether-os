@@ -1,0 +1,156 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aether-domain",
+    "crates/aether-crypto",
+    "crates/aether-erasure",
+    "crates/aether-store",
+    "crates/aether-providers",
+    "crates/aether-engine",
+    "crates/aether-media",
+    "crates/aether-vfs",
+    "crates/aether-server",
+    "crates/aether-sync",
+    "crates/aether-ui",
+    "crates/aether-desktop",
+]
+exclude = ["packages/wasm-erasure"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/aether-os/aether-os"
+
+[workspace.dependencies]
+# Internal crates
+aether-domain = { path = "crates/aether-domain" }
+aether-crypto = { path = "crates/aether-crypto" }
+aether-erasure = { path = "crates/aether-erasure" }
+aether-store = { path = "crates/aether-store" }
+aether-providers = { path = "crates/aether-providers" }
+aether-engine = { path = "crates/aether-engine" }
+aether-media = { path = "crates/aether-media" }
+aether-vfs = { path = "crates/aether-vfs" }
+aether-server = { path = "crates/aether-server" }
+aether-sync = { path = "crates/aether-sync" }
+aether-ui = { path = "crates/aether-ui" }
+
+# Serialization & domain
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+thiserror = "2"
+bytes = "1"
+base64 = "0.22"
+
+# Cryptography
+argon2 = "0.5"
+aes-gcm = "0.10"
+bcrypt = "0.17"
+hkdf = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
+blake3 = "1"
+rand = "0.8"
+zeroize = { version = "1", features = ["zeroize_derive"] }
+secrecy = "0.10"
+
+# Erasure coding
+reed-solomon-simd = "3.1"
+reed-solomon-erasure = { version = "6.0", features = ["simd-accel"] }
+
+# Compute & async runtime
+rayon = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+futures = "0.3"
+async-trait = "0.1"
+
+# Persistence & OS keyring
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros", "chrono", "uuid"] }
+keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service"] }
+
+# Networking, server & storage providers
+axum = { version = "0.8", features = ["multipart"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "rustls-tls-webpki-roots"] }
+object_store = { version = "0.11", features = ["aws"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+urlencoding = "2"
+
+# Observability, desktop UI, media & CLI
+iced = { version = "0.13", features = ["tokio", "advanced", "svg", "image"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+rodio = { version = "0.20", default-features = false }
+symphonia = { version = "0.5", features = ["all"] }
+rfd = "0.15"
+open = "5"
+directories = "5"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+metrics = "0.24"
+metrics-exporter-prometheus = { version = "0.16", default-features = false }
+clap = { version = "4", features = ["derive"] }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+
+# Testing & benchmarks
+proptest = "1"
+criterion = "0.5"
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.bench]
+lto = "thin"
+codegen-units = 1
+
+# Keep cryptographic, hashing & erasure crates fully optimized in dev builds so
+# AES-NI, PCLMULQDQ, AVX2 & Argon2id run at hardware speed during development.
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.dev.package.aes-gcm]
+opt-level = 3
+
+[profile.dev.package.ghash]
+opt-level = 3
+
+[profile.dev.package.polyval]
+opt-level = 3
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake3]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.reed-solomon-simd]
+opt-level = 3
+
+[profile.dev.package.reed-solomon-erasure]
+opt-level = 3
+
+[profile.dev.package.aether-crypto]
+opt-level = 3
+
+[profile.dev.package.aether-erasure]
+opt-level = 3

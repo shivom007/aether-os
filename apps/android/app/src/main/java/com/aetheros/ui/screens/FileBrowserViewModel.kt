@@ -1,20 +1,21 @@
 package com.aetheros.ui.screens
 
-import android.util.Log
+import android.content.Context
+import android.graphics.BitmapFactory
+import android.net.Uri
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.aetheros.api.AetherApi
-import com.aetheros.api.ServerFile
-import com.aetheros.downloader.StreamingManager
+import com.aetheros.data.VaultRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import javax.inject.Inject
 
 data class Breadcrumb(val id: Long?, val name: String)
@@ -31,131 +32,265 @@ sealed class AetherItem {
     data class File(
         override val id: Long,
         override val name: String,
+        val sizeBytes: Long,
         val size: String,
-        val isVideo: Boolean
-    ) : AetherItem()
+        val mimeType: String,
+        val hasThumbnail: Boolean
+    ) : AetherItem() {
+        val isVideoOrAudio: Boolean
+            get() = mimeType.startsWith("video/") ||
+                mimeType.startsWith("audio/") ||
+                listOf(".mp4", ".m4v", ".mov", ".mkv", ".webm", ".mp3", ".wav", ".flac", ".m4a")
+                    .any { name.lowercase().endsWith(it) }
+
+        val isImage: Boolean
+            get() = mimeType.startsWith("image/") ||
+                listOf(".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
+                    .any { name.lowercase().endsWith(it) }
+    }
 }
 
 @HiltViewModel
 class FileBrowserViewModel @Inject constructor(
-    private val api: AetherApi,
-    savedStateHandle: androidx.lifecycle.SavedStateHandle,
-    private val streamingManager: StreamingManager
+    private val vaultRepo: VaultRepository,
+    savedStateHandle: SavedStateHandle
 ) : ViewModel() {
 
-    private val volumeId: String = checkNotNull(savedStateHandle["volumeId"])
+    val volumeId: String = checkNotNull(savedStateHandle["volumeId"])
 
-    private val _volume = MutableStateFlow<com.aetheros.api.ServerVolume?>(null)
-    val volume: StateFlow<com.aetheros.api.ServerVolume?> = _volume
+    private val _vaultName = MutableStateFlow("Vault")
+    val vaultName: StateFlow<String> = _vaultName
 
-    fun setStreamContext(file: AetherItem.File, masterKey: ByteArray, kdfSalt: ByteArray) {
-        streamingManager.masterKey = masterKey
-        streamingManager.kdfSalt = kdfSalt
-        
-        // Only set the placeholder activeFile if startPromptTimePrefetch didn't already populate the real one
-        if (streamingManager.activeFile?.id != file.id) {
-            streamingManager.activeFile = com.aetheros.api.ServerFile(
-                id = file.id,
-                userId = 0L,
-                volumeId = volumeId,
-                folderId = null,
-                name = file.name,
-                size = 0L, // Placeholder
-                mimeType = "video/mp4",
-                thumbnail = null,
-                fingerprint = null,
-                createdAt = "",
-                updatedAt = "",
-                versions = emptyList() // The real ones are fetched by VideoPlayerScreen
-            )
-        }
-    }
+    private val _vaultKind = MutableStateFlow("Single cloud")
+    val vaultKind: StateFlow<String> = _vaultKind
 
-
+    private val _isUnlocked = MutableStateFlow(false)
+    val isUnlocked: StateFlow<Boolean> = _isUnlocked
 
     private val _items = MutableStateFlow<List<AetherItem>>(emptyList())
     val items: StateFlow<List<AetherItem>> = _items
 
-    private val _isLoading = MutableStateFlow(true)
+    private val _thumbnails = MutableStateFlow<Map<Long, ImageBitmap>>(emptyMap())
+    val thumbnails: StateFlow<Map<Long, ImageBitmap>> = _thumbnails
+
+    private val _isLoading = MutableStateFlow(false)
     val isLoading: StateFlow<Boolean> = _isLoading
 
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error
 
-    private val _path = MutableStateFlow<List<Breadcrumb>>(listOf(Breadcrumb(null, "Vault")))
+    private val _statusBanner = MutableStateFlow<String?>(null)
+    val statusBanner: StateFlow<String?> = _statusBanner
+
+    private val _path = MutableStateFlow<List<Breadcrumb>>(listOf(Breadcrumb(null, "Root")))
     val path: StateFlow<List<Breadcrumb>> = _path
 
+    private val _previewImage = MutableStateFlow<Pair<String, ImageBitmap>?>(null)
+    val previewImage: StateFlow<Pair<String, ImageBitmap>?> = _previewImage
+
     init {
-        viewModelScope.launch {
-            try {
-                _volume.value = api.listVolumes().find { it.id == volumeId }
-            } catch (e: Exception) {
-                // Ignore for now
-            }
-        }
-        fetchFiles()
+        refreshLockState()
     }
 
-    fun fetchFiles() {
+    fun refreshLockState() {
+        viewModelScope.launch {
+            vaultRepo.refreshAll()
+            val vol = vaultRepo.volumes.value.firstOrNull { it.id == volumeId }
+            if (vol != null) {
+                _vaultName.value = vol.name
+                _vaultKind.value = vol.kindLabel
+                _isUnlocked.value = vol.unlocked
+                if (vol.unlocked) {
+                    loadItems()
+                }
+            }
+        }
+    }
+
+    fun unlockVault(passphrase: String) {
         viewModelScope.launch {
             _isLoading.value = true
             _error.value = null
-            try {
-                val currentParentId = _path.value.last().id
-                val response = api.listFiles(volumeId = volumeId, parentId = currentParentId)
-                
-                val folders = response.folders.map { AetherItem.Folder(it.id, it.name) }
-                val files = response.files.map { serverFile ->
-                    AetherItem.File(
-                        id = serverFile.id,
-                        name = serverFile.name,
-                        size = formatSize(serverFile.size),
-                        isVideo = serverFile.mimeType.startsWith("video/")
-                    )
-                }
-                
-                _items.value = folders + files
-            } catch (e: Exception) {
-                Log.e("FileBrowserViewModel", "Failed to fetch files", e)
-                _error.value = e.message ?: "Failed to connect to Aether node"
-            } finally {
-                _isLoading.value = false
+            val res = vaultRepo.unlockVolume(volumeId, passphrase)
+            _isLoading.value = false
+            res.onSuccess {
+                _isUnlocked.value = true
+                loadItems()
+            }.onFailure { err ->
+                _error.value = err.message ?: "Incorrect passphrase"
             }
         }
     }
 
-    fun navigateToFolder(id: Long, name: String) {
-        val currentPath = _path.value.toMutableList()
-        currentPath.add(Breadcrumb(id, name))
-        _path.value = currentPath
-        fetchFiles()
+    fun lockVault() {
+        viewModelScope.launch {
+            vaultRepo.lockVolume(volumeId)
+            _isUnlocked.value = false
+            _items.value = emptyList()
+            _thumbnails.value = emptyMap()
+        }
+    }
+
+    fun loadItems() {
+        viewModelScope.launch {
+            if (!_isUnlocked.value) return@launch
+            _isLoading.value = true
+            _error.value = null
+            val currentFolderId = _path.value.last().id
+            val res = vaultRepo.listDirectory(volumeId, currentFolderId)
+            _isLoading.value = false
+            res.onSuccess { dir ->
+                val folders = dir.folders.map { AetherItem.Folder(it.id, it.name) }
+                val files = dir.files.map {
+                    AetherItem.File(
+                        id = it.id,
+                        name = it.name,
+                        sizeBytes = it.sizeBytes,
+                        size = formatBytes(it.sizeBytes),
+                        mimeType = it.mimeType,
+                        hasThumbnail = it.hasThumbnail
+                    )
+                }
+                _items.value = folders + files
+                files.filter { it.hasThumbnail && !_thumbnails.value.containsKey(it.id) }
+                    .take(24)
+                    .forEach { file -> loadThumbnailAsync(file.id) }
+            }.onFailure { err ->
+                _error.value = err.message ?: "Could not load directory"
+            }
+        }
+    }
+
+    private fun loadThumbnailAsync(fileId: Long) {
+        viewModelScope.launch {
+            val bytes = vaultRepo.loadThumbnail(fileId) ?: return@launch
+            val bmp = withContext(Dispatchers.Default) {
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            } ?: return@launch
+            _thumbnails.value = _thumbnails.value + (fileId to bmp)
+        }
+    }
+
+    fun enterFolder(folder: AetherItem.Folder) {
+        _path.value = _path.value + Breadcrumb(folder.id, folder.name)
+        loadItems()
+    }
+
+    fun navigateToBreadcrumb(index: Int) {
+        if (index < _path.value.size) {
+            _path.value = _path.value.take(index + 1)
+            loadItems()
+        }
     }
 
     fun navigateUp(): Boolean {
-        val currentPath = _path.value
-        if (currentPath.size > 1) {
-            _path.value = currentPath.dropLast(1)
-            fetchFiles()
+        if (_path.value.size > 1) {
+            _path.value = _path.value.dropLast(1)
+            loadItems()
             return true
         }
         return false
     }
 
-    fun navigateToBreadcrumbIndex(index: Int) {
-        val currentPath = _path.value
-        if (index in currentPath.indices) {
-            _path.value = currentPath.take(index + 1)
-            fetchFiles()
+    fun createFolder(name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            val res = vaultRepo.createFolder(volumeId, _path.value.last().id, clean)
+            res.onSuccess {
+                loadItems()
+            }.onFailure { err ->
+                _error.value = err.message ?: "Could not create folder"
+            }
         }
     }
 
-    private fun formatSize(bytes: Long): String {
-        if (bytes < 1024) return "$bytes B"
-        val kb = bytes / 1024.0
-        if (kb < 1024) return String.format("%.1f KB", kb)
-        val mb = kb / 1024.0
-        if (mb < 1024) return String.format("%.1f MB", mb)
-        val gb = mb / 1024.0
-        return String.format("%.1f GB", gb)
+    fun uploadFile(uri: Uri) {
+        viewModelScope.launch {
+            _statusBanner.value = "Encrypting and uploading..."
+            _error.value = null
+            val res = vaultRepo.uploadUri(volumeId, _path.value.last().id, uri)
+            res.onSuccess { file ->
+                _statusBanner.value = "Encrypted & uploaded \"${file.name}\""
+                loadItems()
+            }.onFailure { err ->
+                _statusBanner.value = null
+                _error.value = err.message ?: "Upload failed"
+            }
+        }
+    }
+
+    fun exportDecryptedFile(file: AetherItem.File, destUri: Uri) {
+        viewModelScope.launch {
+            _statusBanner.value = "Decrypting \"${file.name}\"..."
+            _error.value = null
+            val res = vaultRepo.exportFileToUri(file.id, destUri)
+            res.onSuccess {
+                _statusBanner.value = "Saved decrypted copy of \"${file.name}\""
+            }.onFailure { err ->
+                _statusBanner.value = null
+                _error.value = err.message ?: "Download failed"
+            }
+        }
+    }
+
+    fun previewImageFile(context: Context, file: AetherItem.File) {
+        viewModelScope.launch {
+            _statusBanner.value = "Decrypting preview..."
+            val stageDir = File(context.cacheDir, "img_preview")
+            stageDir.mkdirs()
+            val outFile = File(stageDir, file.name)
+            val res = withContext(Dispatchers.IO) {
+                com.aetheros.nativebridge.AetherEngineJson.parseResult<Boolean>(
+                    com.aetheros.nativebridge.AetherNativeBridge.nativeDownloadFile(file.id, outFile.absolutePath)
+                )
+            }
+            _statusBanner.value = null
+            if (res.isSuccess && outFile.exists()) {
+                val bmp = withContext(Dispatchers.Default) {
+                    BitmapFactory.decodeFile(outFile.absolutePath)?.asImageBitmap()
+                }
+                outFile.delete()
+                if (bmp != null) {
+                    _previewImage.value = file.name to bmp
+                } else {
+                    _error.value = "Could not decode image"
+                }
+            } else {
+                _error.value = res.exceptionOrNull()?.message ?: "Could not decrypt image"
+            }
+        }
+    }
+
+    fun closeImagePreview() {
+        _previewImage.value = null
+    }
+
+    fun deleteItem(item: AetherItem) {
+        viewModelScope.launch {
+            val res = when (item) {
+                is AetherItem.Folder -> vaultRepo.deleteFolder(item.id)
+                is AetherItem.File -> vaultRepo.deleteFile(item.id)
+            }
+            res.onSuccess {
+                _statusBanner.value = "Deleted \"${item.name}\""
+                loadItems()
+            }.onFailure { err ->
+                _error.value = err.message ?: "Could not delete item"
+            }
+        }
+    }
+
+    fun dismissBanner() {
+        _statusBanner.value = null
+    }
+
+    private fun formatBytes(bytes: Long): String {
+        return when {
+            bytes < 1024 -> "$bytes B"
+            bytes < 1024 * 1024 -> "${bytes / 1024} KB"
+            bytes < 1024L * 1024 * 1024 -> String.format("%.1f MB", bytes / (1024.0 * 1024.0))
+            else -> String.format("%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+        }
     }
 }

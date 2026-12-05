@@ -1,0 +1,32 @@
+[package]
+name = "aether-erasure"
+description = "Dual-codec Reed-Solomon (legacy Vandermonde + Leopard SIMD), BLAKE3 shard framing, hedging math"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aether-domain.workspace = true
+reed-solomon-simd.workspace = true
+reed-solomon-erasure.workspace = true
+blake3.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+proptest.workspace = true
+criterion.workspace = true
+base64.workspace = true
+rand.workspace = true
+
+[[bench]]
+name = "erasure_bench"
+harness = false
+
+[[example]]
+name = "gen_legacy_vectors"

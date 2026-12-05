@@ -1,0 +1,32 @@
+[package]
+name = "aether-vfs"
+description = "Pure-Rust zero-knowledge virtual filesystem, encrypted write-back staging, inode table, and authenticated WebDAV drive mount"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aether-domain.workspace = true
+aether-engine.workspace = true
+aether-media.workspace = true
+aes-gcm.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+urlencoding.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+aether-providers.workspace = true
+aether-store.workspace = true
+secrecy.workspace = true
+tempfile.workspace = true

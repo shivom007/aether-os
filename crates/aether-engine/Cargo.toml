@@ -1,0 +1,49 @@
+[package]
+name = "aether-engine"
+description = "Core Aether-OS orchestrator: bounded pipelines, hedged fetch, durable worker pool, metrics, and headless CLI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aether-domain.workspace = true
+aether-crypto.workspace = true
+aether-erasure.workspace = true
+aether-media.workspace = true
+aether-store.workspace = true
+aether-providers.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+clap.workspace = true
+futures.workspace = true
+metrics.workspace = true
+metrics-exporter-prometheus.workspace = true
+rand.workspace = true
+rayon.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+image.workspace = true
+tempfile.workspace = true
+
+[[bin]]
+name = "aether-cli"
+path = "src/bin/aether-cli.rs"
