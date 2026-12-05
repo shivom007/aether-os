@@ -6,10 +6,13 @@
 mod bridge;
 mod metrics_http;
 mod peer_server;
+mod tray;
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,10 +23,18 @@ use aether_ui::UiChannels;
 use aether_vfs::MountManager;
 use clap::Parser;
 use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
+use uuid::Uuid;
+
+#[derive(Serialize, Deserialize)]
+struct InstanceInfo {
+    port: u16,
+    secret: String,
+}
 
 #[derive(Parser)]
 #[command(name = "aether-desktop", about = "Aether-OS pure-Rust zero-knowledge desktop app")]
@@ -59,6 +70,10 @@ struct Args {
     /// Optional explicit advertised Tailscale or LAN base URL for mobile QR pairing.
     #[arg(long)]
     peer_url: Option<String>,
+
+    /// Allow running an independent second instance alongside an already-running desktop app.
+    #[arg(long)]
+    allow_multiple: bool,
 }
 
 fn default_db_path() -> PathBuf {
@@ -85,12 +100,60 @@ fn default_staging_dir() -> PathBuf {
     }
 }
 
+fn notify_existing_instance(instance_path: &Path) {
+    let Ok(raw) = std::fs::read_to_string(instance_path) else {
+        return;
+    };
+    let Ok(info) = serde_json::from_str::<InstanceInfo>(&raw) else {
+        return;
+    };
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), info.port);
+    if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(800)) {
+        let req = format!(
+            "POST /local/focus HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Aether-Focus: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            info.secret
+        );
+        let _ = stream.write_all(req.as_bytes());
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Prefer discrete GPU (e.g. NVIDIA RTX) over integrated graphics when available.
     if std::env::var_os("WGPU_POWER_PREFERENCE").is_none() {
         std::env::set_var("WGPU_POWER_PREFERENCE", "high");
     }
     let args = Args::parse();
+    let db_path = args.db.unwrap_or_else(default_db_path);
+    let db_dir = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let _ = std::fs::create_dir_all(&db_dir);
+    let lock_path = db_dir.join("aether-desktop.lock");
+    let instance_info_path = db_dir.join("desktop-instance.json");
+
+    let mut _instance_lock: Option<std::fs::File> = None;
+    if !args.allow_multiple {
+        if let Ok(lock_file) = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            match fs4::FileExt::try_lock(&lock_file) {
+                Ok(()) => {
+                    _instance_lock = Some(lock_file);
+                }
+                Err(_) => {
+                    notify_existing_instance(&instance_info_path);
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     let log_dir = args.log_dir.unwrap_or_else(default_log_dir);
     let log_display = log_dir.display().to_string();
     let _ = std::fs::create_dir_all(&log_dir);
@@ -110,7 +173,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let db_path = args.db.unwrap_or_else(default_db_path);
     let db_display = db_path.display().to_string();
     if let Some(ref url) = args.remote_url {
         tracing::info!(remote_url = %url, "Starting Aether Desktop in Mode B (remote delta sync)");
@@ -194,6 +256,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (media_frame_tx, media_frame_rx) = watch::channel(None);
     let auto_lock = Arc::new(AtomicU64::new(args.auto_lock_minutes));
 
+    if let Some(ref ps) = peer_server {
+        let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        ps.enable_local_focus(secret.clone(), evt_tx.clone());
+        if !args.allow_multiple {
+            let info = InstanceInfo {
+                port: ps.listen_port(),
+                secret,
+            };
+            if let Ok(json) = serde_json::to_vec(&info) {
+                let _ = std::fs::write(&instance_info_path, json);
+            }
+        }
+    }
+
+    let tray_handle = tray::TrayHandle::build(evt_tx.clone(), cmd_tx.clone());
+
     let engine_bridge = engine.clone();
     let shutdown_bridge = shutdown.clone();
     let mount_bridge = Arc::clone(&mount_manager);
@@ -219,6 +297,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let ui_res = aether_ui::run_desktop_app(channels, db_display);
+    drop(tray_handle);
+    if !args.allow_multiple {
+        let _ = std::fs::remove_file(&instance_info_path);
+    }
 
     shutdown.cancel();
     rt.block_on(mount_manager.unmount_all());

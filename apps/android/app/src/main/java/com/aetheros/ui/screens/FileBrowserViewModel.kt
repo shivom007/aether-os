@@ -35,7 +35,9 @@ sealed class AetherItem {
         val sizeBytes: Long,
         val size: String,
         val mimeType: String,
-        val hasThumbnail: Boolean
+        val hasThumbnail: Boolean,
+        val isPinned: Boolean = false,
+        val conflictLabel: String? = null
     ) : AetherItem() {
         val isVideoOrAudio: Boolean
             get() = mimeType.startsWith("video/") ||
@@ -107,11 +109,13 @@ class FileBrowserViewModel @Inject constructor(
         }
     }
 
-    fun unlockVault(passphrase: String) {
+    fun hasBiometricKey(): Boolean = vaultRepo.hasBiometricKey(volumeId)
+
+    fun unlockVault(passphrase: String, rememberBiometric: Boolean = false) {
         viewModelScope.launch {
             _isLoading.value = true
             _error.value = null
-            val res = vaultRepo.unlockVolume(volumeId, passphrase)
+            val res = vaultRepo.unlockVolumeWithRemember(volumeId, passphrase, rememberBiometric)
             _isLoading.value = false
             res.onSuccess {
                 _isUnlocked.value = true
@@ -122,12 +126,45 @@ class FileBrowserViewModel @Inject constructor(
         }
     }
 
+    fun unlockBiometrically() {
+        viewModelScope.launch {
+            _isLoading.value = true
+            _error.value = null
+            val res = vaultRepo.unlockVolumeBiometrically(volumeId)
+            _isLoading.value = false
+            res.onSuccess {
+                _isUnlocked.value = true
+                loadItems()
+            }.onFailure { err ->
+                _error.value = err.message ?: "Biometric unlock failed"
+            }
+        }
+    }
+
     fun lockVault() {
         viewModelScope.launch {
             vaultRepo.lockVolume(volumeId)
             _isUnlocked.value = false
             _items.value = emptyList()
             _thumbnails.value = emptyMap()
+        }
+    }
+
+    fun toggleFilePinned(file: AetherItem.File) {
+        viewModelScope.launch {
+            _isLoading.value = true
+            val res = vaultRepo.setFilePinned(file.id, !file.isPinned)
+            _isLoading.value = false
+            res.onSuccess { nowPinned ->
+                _statusBanner.value = if (nowPinned) {
+                    "Pinned \"${file.name}\" for offline access"
+                } else {
+                    "Removed offline pin for \"${file.name}\""
+                }
+                loadItems()
+            }.onFailure { err ->
+                _error.value = err.message ?: "Failed to update offline pin"
+            }
         }
     }
 
@@ -148,7 +185,9 @@ class FileBrowserViewModel @Inject constructor(
                         sizeBytes = it.sizeBytes,
                         size = formatBytes(it.sizeBytes),
                         mimeType = it.mimeType,
-                        hasThumbnail = it.hasThumbnail
+                        hasThumbnail = it.hasThumbnail,
+                        isPinned = it.isPinned,
+                        conflictLabel = it.conflictLabel
                     )
                 }
                 _items.value = folders + files

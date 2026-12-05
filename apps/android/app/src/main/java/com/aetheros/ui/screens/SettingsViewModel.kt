@@ -1,11 +1,16 @@
 package com.aetheros.ui.screens
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.aetheros.data.VaultRepository
+import com.aetheros.nativebridge.BiometricVaultKeyStore
 import com.aetheros.nativebridge.DesktopStatus
 import com.aetheros.nativebridge.EngineInfo
 import com.aetheros.nativebridge.EngineProvider
+import com.aetheros.nativebridge.GeneratedPairingCode
+import com.aetheros.nativebridge.PairedPeer
+import com.aetheros.sync.PeerHostService
 import com.aetheros.ui.theme.AccentPreset
 import com.aetheros.ui.theme.AppearanceRepository
 import com.aetheros.ui.theme.AppearanceSettings
@@ -24,12 +29,14 @@ import javax.inject.Inject
 @HiltViewModel
 class SettingsViewModel @Inject constructor(
     private val appearanceRepo: AppearanceRepository,
-    private val vaultRepository: VaultRepository
+    private val vaultRepository: VaultRepository,
+    private val biometricKeyStore: BiometricVaultKeyStore
 ) : ViewModel() {
 
     val appearance: StateFlow<AppearanceSettings> = appearanceRepo.settings
     val providers: StateFlow<List<EngineProvider>> = vaultRepository.providers
     val desktopStatus: StateFlow<DesktopStatus> = vaultRepository.desktopStatus
+    val pairedPeers: StateFlow<List<PairedPeer>> = vaultRepository.pairedPeers
     val engineInfo: StateFlow<EngineInfo> = vaultRepository.engineInfo
 
     private val _syncBusy = MutableStateFlow(false)
@@ -40,6 +47,12 @@ class SettingsViewModel @Inject constructor(
 
     private val _syncError = MutableStateFlow<String?>(null)
     val syncError: StateFlow<String?> = _syncError
+
+    private val _generatedPairing = MutableStateFlow<GeneratedPairingCode?>(null)
+    val generatedPairing: StateFlow<GeneratedPairingCode?> = _generatedPairing
+
+    private val _peerHostEnabled = MutableStateFlow(biometricKeyStore.isPeerHostServiceEnabled)
+    val peerHostEnabled: StateFlow<Boolean> = _peerHostEnabled
 
     init {
         refresh()
@@ -73,6 +86,41 @@ class SettingsViewModel @Inject constructor(
             }.onFailure { err ->
                 _syncError.value = err.message ?: "Pairing failed"
             }
+        }
+    }
+
+    fun generateDevicePairingCode(preferDirect: Boolean) {
+        viewModelScope.launch {
+            _syncBusy.value = true
+            _syncError.value = null
+            _syncMessage.value = null
+            val res = vaultRepository.generateDevicePairingCode(preferDirect)
+            _syncBusy.value = false
+            res.onSuccess { code ->
+                _generatedPairing.value = code
+            }.onFailure { err ->
+                _syncError.value = err.message ?: "Could not generate pairing code"
+            }
+        }
+    }
+
+    fun clearGeneratedPairingCode() {
+        _generatedPairing.value = null
+    }
+
+    fun revokePairedPeer(deviceId: String) {
+        viewModelScope.launch {
+            vaultRepository.revokePairedPeer(deviceId)
+        }
+    }
+
+    fun togglePeerHostService(context: Context, enabled: Boolean) {
+        biometricKeyStore.isPeerHostServiceEnabled = enabled
+        _peerHostEnabled.value = enabled
+        if (enabled) {
+            PeerHostService.start(context)
+        } else {
+            PeerHostService.stop(context)
         }
     }
 

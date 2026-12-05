@@ -7,6 +7,7 @@ import android.provider.OpenableColumns
 import com.aetheros.nativebridge.AetherEngineJson
 import com.aetheros.nativebridge.AetherNativeBridge
 import com.aetheros.nativebridge.AndroidKeystoreKeyProvider
+import com.aetheros.nativebridge.BiometricVaultKeyStore
 import com.aetheros.nativebridge.DesktopStatus
 import com.aetheros.nativebridge.EngineActivitySnapshot
 import com.aetheros.nativebridge.EngineDirectory
@@ -16,9 +17,14 @@ import com.aetheros.nativebridge.EngineInfo
 import com.aetheros.nativebridge.EngineMediaStream
 import com.aetheros.nativebridge.EngineProvider
 import com.aetheros.nativebridge.EngineVolume
+import com.aetheros.nativebridge.GeneratedPairingCode
 import com.aetheros.nativebridge.OAuthStatusResult
 import com.aetheros.nativebridge.PairResult
+import com.aetheros.nativebridge.PairedPeer
+import com.aetheros.nativebridge.RecoveryKitResult
 import com.aetheros.nativebridge.SyncResult
+import com.aetheros.nativebridge.VolumeHealth
+import com.aetheros.sync.TransferNotifications
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,17 +32,20 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 import javax.inject.Singleton
 
 @Singleton
 class VaultRepository @Inject constructor(
     @ApplicationContext private val context: Context,
-    private val keyProvider: AndroidKeystoreKeyProvider
+    private val keyProvider: AndroidKeystoreKeyProvider,
+    private val biometricKeyStore: BiometricVaultKeyStore
 ) {
     private val initLock = Any()
     @Volatile
     private var initialized = false
+    private val nextTransferNotifId = AtomicInteger(3100)
 
     private val _volumes = MutableStateFlow<List<EngineVolume>>(emptyList())
     val volumes: StateFlow<List<EngineVolume>> = _volumes
@@ -53,6 +62,9 @@ class VaultRepository @Inject constructor(
     private val _desktopStatus = MutableStateFlow(DesktopStatus())
     val desktopStatus: StateFlow<DesktopStatus> = _desktopStatus
 
+    private val _pairedPeers = MutableStateFlow<List<PairedPeer>>(emptyList())
+    val pairedPeers: StateFlow<List<PairedPeer>> = _pairedPeers
+
     private val _engineInfo = MutableStateFlow(EngineInfo())
     val engineInfo: StateFlow<EngineInfo> = _engineInfo
 
@@ -62,7 +74,7 @@ class VaultRepository @Inject constructor(
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error
 
-    private fun ensureInitialized() {
+    fun ensureInitialized() {
         if (initialized) return
         synchronized(initLock) {
             if (initialized) return
@@ -124,9 +136,27 @@ class VaultRepository @Inject constructor(
             AetherNativeBridge.nativeDesktopStatus()
         ).onSuccess { _desktopStatus.value = it }
 
+        AetherEngineJson.parseWithType<List<PairedPeer>>(
+            AetherNativeBridge.nativeListPairedPeers(),
+            AetherEngineJson.listPairedPeersType()
+        ).onSuccess { _pairedPeers.value = it }
+
         AetherEngineJson.parseResult<EngineInfo>(
             AetherNativeBridge.nativeEngineInfo()
         ).onSuccess { _engineInfo.value = it }
+    }
+
+    fun refreshPeerHostFromTailscale() {
+        publishMobilePeerHost()
+    }
+
+    suspend fun refreshDesktopStatus(): DesktopStatus = withContext(Dispatchers.IO) {
+        ensureInitialized()
+        val st = AetherEngineJson.parseResult<DesktopStatus>(
+            AetherNativeBridge.nativeDesktopStatus()
+        ).getOrDefault(DesktopStatus())
+        _desktopStatus.value = st
+        st
     }
 
     private fun triggerBackgroundPeerSyncIfOnline() {
@@ -190,15 +220,53 @@ class VaultRepository @Inject constructor(
         res
     }
 
-    suspend fun unlockVolume(volumeId: String, passphrase: String): Result<Boolean> = withContext(Dispatchers.IO) {
+    fun hasBiometricKey(volumeId: String): Boolean = biometricKeyStore.hasSavedKey(volumeId)
+
+    fun forgetBiometricKey(volumeId: String) {
+        biometricKeyStore.deleteVolumeKey(volumeId)
+    }
+
+    suspend fun unlockVolume(volumeId: String, passphrase: String): Result<Boolean> =
+        unlockVolumeWithRemember(volumeId, passphrase, rememberBiometric = false)
+
+    suspend fun unlockVolumeWithRemember(
+        volumeId: String,
+        passphrase: String,
+        rememberBiometric: Boolean
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
         ensureInitialized()
         val res = AetherEngineJson.parseResult<Boolean>(
             AetherNativeBridge.nativeUnlockVolume(volumeId, passphrase)
         )
         if (res.isSuccess) {
+            if (rememberBiometric) {
+                AetherNativeBridge.nativeExportVolumeKey(volumeId)?.let { rawKey ->
+                    biometricKeyStore.saveVolumeKey(volumeId, rawKey)
+                    rawKey.fill(0)
+                }
+            }
             reloadAllLocal()
         }
         res
+    }
+
+    suspend fun unlockVolumeBiometrically(volumeId: String): Result<Boolean> = withContext(Dispatchers.IO) {
+        ensureInitialized()
+        val rawKey = biometricKeyStore.loadVolumeKey(volumeId)
+            ?: return@withContext Result.failure(IllegalStateException("No saved biometric key for this vault"))
+        return@withContext try {
+            val res = AetherEngineJson.parseResult<Boolean>(
+                AetherNativeBridge.nativeUnlockVolumeWithKey(volumeId, rawKey)
+            )
+            if (res.isSuccess) {
+                reloadAllLocal()
+            } else {
+                biometricKeyStore.deleteVolumeKey(volumeId)
+            }
+            res
+        } finally {
+            rawKey.fill(0)
+        }
     }
 
     suspend fun lockVolume(volumeId: String): Result<Boolean> = withContext(Dispatchers.IO) {
@@ -354,13 +422,24 @@ class VaultRepository @Inject constructor(
         val stageDir = File(context.cacheDir, "upload_stage/${UUID.randomUUID()}")
         stageDir.mkdirs()
         val tempFile = File(stageDir, File(fileName).name)
+        val notifId = nextTransferNotifId.incrementAndGet()
+
+        TransferNotifications.showTransferProgress(
+            context,
+            notifId,
+            "Encrypting & uploading",
+            fileName,
+            indeterminate = true
+        )
 
         return@withContext try {
             resolver.openInputStream(uri)?.use { input ->
                 tempFile.outputStream().use { output ->
                     input.copyTo(output, bufferSize = 256 * 1024)
                 }
-            } ?: return@withContext Result.failure(IllegalStateException("Could not open selected file"))
+            } ?: return@withContext Result.failure<EngineFile>(IllegalStateException("Could not open selected file")).also {
+                TransferNotifications.finishTransferNotification(context, notifId, "Upload failed", fileName, isError = true)
+            }
 
             val res = AetherEngineJson.parseResult<EngineFile>(
                 AetherNativeBridge.nativeUploadFile(
@@ -371,11 +450,15 @@ class VaultRepository @Inject constructor(
                 )
             )
             if (res.isSuccess) {
+                TransferNotifications.finishTransferNotification(context, notifId, "Encrypted upload complete", fileName, isError = false)
                 triggerBackgroundPeerSyncIfOnline()
                 reloadAllLocal()
+            } else {
+                TransferNotifications.finishTransferNotification(context, notifId, "Upload failed", res.exceptionOrNull()?.message ?: fileName, isError = true)
             }
             res
         } catch (e: Exception) {
+            TransferNotifications.finishTransferNotification(context, notifId, "Upload failed", e.message ?: fileName, isError = true)
             Result.failure(e)
         } finally {
             stageDir.deleteRecursively()
@@ -387,20 +470,37 @@ class VaultRepository @Inject constructor(
         val stageDir = File(context.cacheDir, "download_stage/${UUID.randomUUID()}")
         stageDir.mkdirs()
         val tempFile = File(stageDir, "decrypted.bin")
+        val notifId = nextTransferNotifId.incrementAndGet()
+
+        TransferNotifications.showTransferProgress(
+            context,
+            notifId,
+            "Decrypting file",
+            "Streaming encrypted shards...",
+            indeterminate = true
+        )
 
         return@withContext try {
             val res = AetherEngineJson.parseResult<Boolean>(
                 AetherNativeBridge.nativeDownloadFile(fileId, tempFile.absolutePath)
             )
-            if (res.isFailure) return@withContext res
+            if (res.isFailure) {
+                TransferNotifications.finishTransferNotification(context, notifId, "Download failed", res.exceptionOrNull()?.message ?: "Error", isError = true)
+                return@withContext res
+            }
             context.contentResolver.openOutputStream(destUri)?.use { out ->
                 tempFile.inputStream().use { input ->
                     input.copyTo(out, bufferSize = 256 * 1024)
                 }
-            } ?: return@withContext Result.failure(IllegalStateException("Could not write destination file"))
+            } ?: run {
+                TransferNotifications.finishTransferNotification(context, notifId, "Download failed", "Could not write destination", isError = true)
+                return@withContext Result.failure(IllegalStateException("Could not write destination file"))
+            }
+            TransferNotifications.finishTransferNotification(context, notifId, "Decrypted download saved", "Saved cleanly", isError = false)
             reloadAllLocal()
             Result.success(true)
         } catch (e: Exception) {
+            TransferNotifications.finishTransferNotification(context, notifId, "Download failed", e.message ?: "Error", isError = true)
             Result.failure(e)
         } finally {
             stageDir.deleteRecursively()
@@ -472,6 +572,84 @@ class VaultRepository @Inject constructor(
         ensureInitialized()
         val res = AetherEngineJson.parseResult<Boolean>(AetherNativeBridge.nativeUnpairDesktop())
         reloadAllLocal()
+        res
+    }
+
+    suspend fun generateDevicePairingCode(preferDirect: Boolean): Result<GeneratedPairingCode> = withContext(Dispatchers.IO) {
+        ensureInitialized()
+        publishMobilePeerHost()
+        AetherEngineJson.parseResult(
+            AetherNativeBridge.nativeGenerateDevicePairingCode(preferDirect)
+        )
+    }
+
+    suspend fun revokePairedPeer(deviceId: String): Result<Boolean> = withContext(Dispatchers.IO) {
+        ensureInitialized()
+        val res = AetherEngineJson.parseResult<Boolean>(AetherNativeBridge.nativeRevokePairedPeer(deviceId))
+        reloadAllLocal()
+        res
+    }
+
+    suspend fun hasRecoveryKit(volumeId: String): Boolean = withContext(Dispatchers.IO) {
+        ensureInitialized()
+        AetherEngineJson.parseResult<Boolean>(AetherNativeBridge.nativeHasRecoveryKit(volumeId))
+            .getOrDefault(false)
+    }
+
+    suspend fun generateRecoveryKit(volumeId: String): Result<RecoveryKitResult> = withContext(Dispatchers.IO) {
+        ensureInitialized()
+        val res = AetherEngineJson.parseResult<RecoveryKitResult>(
+            AetherNativeBridge.nativeGenerateRecoveryKit(volumeId)
+        )
+        if (res.isSuccess) {
+            triggerBackgroundPeerSyncIfOnline()
+            reloadAllLocal()
+        }
+        res
+    }
+
+    suspend fun recoverVolume(volumeId: String, recoveryKey: String): Result<Boolean> = withContext(Dispatchers.IO) {
+        ensureInitialized()
+        val res = AetherEngineJson.parseResult<Boolean>(
+            AetherNativeBridge.nativeRecoverVolume(volumeId, recoveryKey)
+        )
+        if (res.isSuccess) {
+            reloadAllLocal()
+        }
+        res
+    }
+
+    suspend fun getVolumeHealth(volumeId: String): Result<VolumeHealth> = withContext(Dispatchers.IO) {
+        ensureInitialized()
+        AetherEngineJson.parseResult(AetherNativeBridge.nativeGetVolumeHealth(volumeId))
+    }
+
+    suspend fun migrateVolumeStorage(
+        volumeId: String,
+        kind: String,
+        targetProviderId: Long,
+        dataShards: Int,
+        parityShards: Int
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        ensureInitialized()
+        val res = AetherEngineJson.parseResult<Int>(
+            AetherNativeBridge.nativeMigrateVolumeStorage(volumeId, kind, targetProviderId, dataShards, parityShards)
+        )
+        if (res.isSuccess) {
+            triggerBackgroundPeerSyncIfOnline()
+            reloadAllLocal()
+        }
+        res
+    }
+
+    suspend fun setFilePinned(fileId: Long, pinned: Boolean): Result<Boolean> = withContext(Dispatchers.IO) {
+        ensureInitialized()
+        val res = AetherEngineJson.parseResult<Boolean>(
+            AetherNativeBridge.nativeSetFilePinned(fileId, pinned)
+        )
+        if (res.isSuccess) {
+            reloadAllLocal()
+        }
         res
     }
 

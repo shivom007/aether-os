@@ -210,6 +210,34 @@ pub fn view<'a>(state: &'a AppState, _kind: VolumeKind) -> Element<'a, Message> 
                                 .padding([5, 8])
                                 .style(theme::outline_button)
                                 .on_press(Message::ScrubVolume(v.id.clone())),
+                            )
+                            .push(
+                                button(
+                                    row![
+                                        icons::icon(Icon::Unlock, 12.0, p.text),
+                                        theme::ui_text("Recovery kit", 12.0),
+                                    ]
+                                    .spacing(6)
+                                    .align_y(Alignment::Center),
+                                )
+                                .width(Length::Fill)
+                                .padding([5, 8])
+                                .style(theme::outline_button)
+                                .on_press(Message::GenerateRecoveryKit(v.id.clone())),
+                            )
+                            .push(
+                                button(
+                                    row![
+                                        icons::icon(Icon::Cloud, 12.0, p.text),
+                                        theme::ui_text("Migrate storage", 12.0),
+                                    ]
+                                    .spacing(6)
+                                    .align_y(Alignment::Center),
+                                )
+                                .width(Length::Fill)
+                                .padding([5, 8])
+                                .style(theme::outline_button)
+                                .on_press(Message::OpenMigrateStorageModal(v.id.clone())),
                             );
 
                         if let Some(mi) = mount_info {
@@ -440,6 +468,53 @@ pub fn details_drawer<'a>(
         );
     }
 
+    if let Some(health) = state.vault_health.get(&vol.id) {
+        let healthy_ok = health.at_risk_chunks == 0
+            && health.corrupted_shards == 0
+            && health.missing_shards == 0;
+        let dot_color = if healthy_ok { p.accent } else { p.brass };
+        let summary_label = if healthy_ok {
+            "Healthy redundancy".to_owned()
+        } else {
+            format!("{} chunk(s) below target K", health.at_risk_chunks)
+        };
+        body = body.push(
+            column![
+                theme::ui_text("Redundancy & integrity health", 12.0).color(p.fog),
+                theme::status_dot(dot_color, summary_label),
+                theme::ui_text(
+                    format!(
+                        "{} chunks • {}/{} shards healthy • {} corrupted • {} missing",
+                        health.total_chunks,
+                        health.healthy_shards,
+                        health.total_shards,
+                        health.corrupted_shards,
+                        health.missing_shards
+                    ),
+                    11.5,
+                )
+                .color(p.fog),
+            ]
+            .spacing(4),
+        );
+    }
+
+    if unlocked {
+        body = body.push(
+            row![
+                button(theme::ui_text("Recovery kit", 12.0))
+                    .padding([6, 12])
+                    .style(theme::outline_button)
+                    .on_press(Message::GenerateRecoveryKit(vol.id.clone())),
+                button(theme::ui_text("Migrate storage", 12.0))
+                    .padding([6, 12])
+                    .style(theme::outline_button)
+                    .on_press(Message::OpenMigrateStorageModal(vol.id.clone())),
+            ]
+            .spacing(8),
+        );
+    }
+
     if let Some(mi) = mount_info {
         let mut drive_actions = row![].spacing(8);
         if let Some(ref drive) = mi.mount_point {
@@ -663,13 +738,24 @@ pub fn create_volume_modal<'a>(
 }
 
 /// Modal content for unlocking a locked vault.
+#[allow(clippy::too_many_arguments)]
 pub fn unlock_volume_modal<'a>(
+    state: &'a AppState,
+    volume_id: &'a VolumeId,
     volume_name: &'a str,
     passphrase: &'a str,
     remember_in_keychain: bool,
+    use_recovery_key: bool,
+    recovery_key: &'a str,
 ) -> Element<'a, Message> {
     let p = theme::palette();
-    let form = column![
+    let has_kit = state
+        .recovery_kit_known
+        .get(volume_id)
+        .copied()
+        .unwrap_or(false);
+
+    let mut form = column![
         row![
             container(icons::icon(Icon::Unlock, 16.0, p.accent_text))
                 .width(34)
@@ -682,40 +768,276 @@ pub fn unlock_volume_modal<'a>(
         .spacing(10)
         .align_y(Alignment::Center),
         theme::ui_text(
-            "Enter your passphrase to unlock this vault on this device.",
+            if use_recovery_key {
+                "Enter your offline Vault Recovery Key (AETH-XXXX-...)."
+            } else {
+                "Enter your passphrase to unlock this vault on this device."
+            },
             12.0,
         )
         .color(p.fog),
-        text_input("Passphrase", passphrase)
-            .font(theme::body_font())
-            .size(theme::scaled(13.0))
-            .secure(true)
-            .on_input(Message::UnlockPassphraseChanged)
-            .on_submit(Message::SubmitUnlockVolume)
-            .padding(8)
-            .style(theme::input_style),
-        checkbox("Remember key in OS keychain", remember_in_keychain)
-            .font(theme::body_font())
-            .text_size(theme::scaled(13.0))
-            .on_toggle(Message::UnlockRememberToggled)
-            .style(theme::checkbox_style),
+    ]
+    .spacing(12);
+
+    if has_kit || use_recovery_key {
+        form = form.push(
+            row![
+                button(theme::ui_text("Passphrase", 12.0))
+                    .width(Length::FillPortion(1))
+                    .padding([7, 10])
+                    .style(if !use_recovery_key {
+                        theme::primary_button
+                    } else {
+                        theme::outline_button
+                    })
+                    .on_press(Message::ToggleUnlockRecoveryMode(false)),
+                button(theme::ui_text("Recovery key", 12.0))
+                    .width(Length::FillPortion(1))
+                    .padding([7, 10])
+                    .style(if use_recovery_key {
+                        theme::primary_button
+                    } else {
+                        theme::outline_button
+                    })
+                    .on_press(Message::ToggleUnlockRecoveryMode(true)),
+            ]
+            .width(Length::Fill)
+            .spacing(8),
+        );
+    }
+
+    if use_recovery_key {
+        form = form.push(
+            text_input("AETH-XXXX-XXXX-...", recovery_key)
+                .font(theme::mono_font())
+                .size(theme::scaled(13.0))
+                .on_input(Message::UnlockRecoveryKeyChanged)
+                .on_submit(Message::SubmitUnlockVolume)
+                .padding(8)
+                .style(theme::input_style),
+        );
+    } else {
+        form = form.push(
+            text_input("Passphrase", passphrase)
+                .font(theme::body_font())
+                .size(theme::scaled(13.0))
+                .secure(true)
+                .on_input(Message::UnlockPassphraseChanged)
+                .on_submit(Message::SubmitUnlockVolume)
+                .padding(8)
+                .style(theme::input_style),
+        );
+    }
+
+    form = form
+        .push(
+            checkbox("Remember key in OS keychain", remember_in_keychain)
+                .font(theme::body_font())
+                .text_size(theme::scaled(13.0))
+                .on_toggle(Message::UnlockRememberToggled)
+                .style(theme::checkbox_style),
+        )
+        .push(
+            row![
+                horizontal_space(),
+                button(theme::ui_text("Cancel", 13.0))
+                    .padding([8, 14])
+                    .style(theme::outline_button)
+                    .on_press(Message::CloseModal),
+                button(theme::ui_text(
+                    if use_recovery_key {
+                        "Recover & Unlock"
+                    } else {
+                        "Unlock"
+                    },
+                    13.0,
+                ))
+                .padding([8, 14])
+                .style(theme::primary_button)
+                .on_press(Message::SubmitUnlockVolume),
+            ]
+            .spacing(8),
+        );
+
+    container(form)
+        .width(430)
+        .padding(22)
+        .style(theme::floating_card_style)
+        .into()
+}
+
+/// Modal presenting a freshly generated zero-knowledge Vault Recovery Kit.
+pub fn recovery_kit_modal<'a>(
+    volume_name: &'a str,
+    recovery_key: &'a str,
+) -> Element<'a, Message> {
+    let p = theme::palette();
+    let form = column![
+        theme::ui_semibold(format!("Recovery Kit — \"{volume_name}\""), 18.0).color(p.text),
+        theme::ui_text(
+            "Save this single-secret recovery key offline (password manager or printed safe). It is shown once and never stored in plaintext.",
+            12.0,
+        )
+        .color(p.fog),
+        container(theme::ui_mono(recovery_key, 13.0).color(p.accent_text))
+            .width(Length::Fill)
+            .padding(12)
+            .style(theme::panel_alt_style),
+        row![
+            button(
+                row![
+                    icons::icon(Icon::Copy, 13.0, p.text),
+                    theme::ui_text("Copy key", 12.0),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 14])
+            .style(theme::outline_button)
+            .on_press(Message::CopyToClipboard(
+                recovery_key.to_owned(),
+                "Recovery key copied to clipboard".into(),
+            )),
+            button(theme::ui_text("Open printable sheet", 12.0))
+                .padding([8, 14])
+                .style(theme::outline_button)
+                .on_press(Message::ExportRecoveryKitHtml(
+                    volume_name.to_owned(),
+                    recovery_key.to_owned(),
+                )),
+            horizontal_space(),
+            button(theme::ui_text("Done", 13.0))
+                .padding([8, 14])
+                .style(theme::primary_button)
+                .on_press(Message::CloseModal),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(12);
+
+    container(form)
+        .width(480)
+        .padding(22)
+        .style(theme::floating_card_style)
+        .into()
+}
+
+/// Modal for migrating a vault's erasure profile & storage placement without re-uploading plaintext.
+pub fn migrate_storage_modal<'a>(
+    state: &'a AppState,
+    volume_name: &'a str,
+    kind: VolumeKind,
+    target_provider_id: Option<i64>,
+    data_shards: &'a str,
+    parity_shards: &'a str,
+) -> Element<'a, Message> {
+    let p = theme::palette();
+
+    let kind_picker = row![
+        button(theme::ui_text("Multi-cloud (K+M)", 12.0))
+            .width(Length::FillPortion(1))
+            .padding([8, 12])
+            .style(if kind == VolumeKind::Standard {
+                theme::primary_button
+            } else {
+                theme::outline_button
+            })
+            .on_press(Message::MigrateKindSelected(VolumeKind::Standard)),
+        button(theme::ui_text("Single cloud (1+0)", 12.0))
+            .width(Length::FillPortion(1))
+            .padding([8, 12])
+            .style(if kind == VolumeKind::Enterprise {
+                theme::primary_button
+            } else {
+                theme::outline_button
+            })
+            .on_press(Message::MigrateKindSelected(VolumeKind::Enterprise)),
+    ]
+    .width(Length::Fill)
+    .spacing(8);
+
+    let mut form = column![
+        theme::ui_semibold(format!("Migrate \"{volume_name}\""), 18.0).color(p.text),
+        theme::ui_text(
+            "Re-encode and relocate encrypted chunks across storage profiles without decrypting keys or leaving plaintext on disk.",
+            12.0,
+        )
+        .color(p.fog),
+        kind_picker,
+    ]
+    .spacing(10);
+
+    if kind == VolumeKind::Enterprise {
+        let choices: Vec<ProviderChoice> = state
+            .providers
+            .iter()
+            .map(|pr| ProviderChoice {
+                id: pr.id,
+                label: pr.display_name.clone(),
+            })
+            .collect();
+        let selected = choices
+            .iter()
+            .find(|c| Some(c.id) == target_provider_id)
+            .cloned();
+        form = form.push(theme::ui_text("Target storage provider", 12.0).color(p.fog));
+        form = form.push(
+            pick_list(choices, selected, |c| Message::MigrateProviderSelected(c.id))
+                .placeholder("Select a target provider")
+                .width(Length::Fill)
+                .font(theme::body_font())
+                .text_size(theme::scaled(13.0))
+                .style(theme::pick_list_style)
+                .menu_style(theme::pick_list_menu_style),
+        );
+    } else {
+        form = form.push(
+            row![
+                column![
+                    theme::ui_text("Data shards (K)", 12.0).color(p.fog),
+                    text_input("10", data_shards)
+                        .font(theme::body_font())
+                        .size(theme::scaled(13.0))
+                        .on_input(Message::MigrateDataShardsChanged)
+                        .padding(8)
+                        .style(theme::input_style),
+                ]
+                .width(Length::FillPortion(1))
+                .spacing(4),
+                column![
+                    theme::ui_text("Parity shards (M)", 12.0).color(p.fog),
+                    text_input("4", parity_shards)
+                        .font(theme::body_font())
+                        .size(theme::scaled(13.0))
+                        .on_input(Message::MigrateParityShardsChanged)
+                        .padding(8)
+                        .style(theme::input_style),
+                ]
+                .width(Length::FillPortion(1))
+                .spacing(4),
+            ]
+            .spacing(10),
+        );
+    }
+
+    form = form.push(
         row![
             horizontal_space(),
             button(theme::ui_text("Cancel", 13.0))
                 .padding([8, 14])
                 .style(theme::outline_button)
                 .on_press(Message::CloseModal),
-            button(theme::ui_text("Unlock", 13.0))
+            button(theme::ui_text("Migrate vault", 13.0))
                 .padding([8, 14])
                 .style(theme::primary_button)
-                .on_press(Message::SubmitUnlockVolume),
+                .on_press(Message::SubmitMigrateStorage),
         ]
         .spacing(8),
-    ]
-    .spacing(12);
+    );
 
     container(form)
-        .width(420)
+        .width(440)
         .padding(22)
         .style(theme::floating_card_style)
         .into()

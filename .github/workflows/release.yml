@@ -1,0 +1,85 @@
+name: Release Packaging
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  windows-installer:
+    name: Windows Desktop Release & SHA256
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Windows Desktop & CLI installer/binaries
+        shell: pwsh
+        run: ./packaging/windows/build-installer.ps1 -Version "${{ github.ref_name || '0.1.0' }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aether-os-windows
+          path: dist/windows/*
+
+  linux-packages:
+    name: Linux Release Binaries & Deb
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libgtk-3-dev libxkbcommon-dev libwayland-dev pkg-config dpkg
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Linux release packages
+        run: |
+          chmod +x packaging/linux/build-appimage.sh
+          ./packaging/linux/build-appimage.sh "${{ github.ref_name || '0.1.0' }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aether-os-linux
+          path: dist/linux/*.deb
+
+  macos-dmg:
+    name: macOS Universal DMG
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build macOS DMG
+        run: |
+          chmod +x packaging/macos/build-dmg.sh
+          ./packaging/macos/build-dmg.sh "${{ github.ref_name || '0.1.0' }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aether-os-macos
+          path: dist/macos/*.dmg*
+
+  android-apk:
+    name: Android Release APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager "ndk;30.0.14904198"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - run: cargo install cargo-ndk --locked
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build Android Release APK & SHA256
+        env:
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/30.0.14904198
+        run: |
+          chmod +x apps/android/gradlew apps/android/packaging/build-android-release.sh
+          ./apps/android/packaging/build-android-release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aether-os-android
+          path: dist/android/*

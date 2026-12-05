@@ -372,10 +372,32 @@ pub struct File {
     pub media_metadata: Option<MediaMetadata>,
     /// v3 sealed `{ name, mime_type, media_metadata }` envelope.
     pub encrypted_meta: Option<Vec<u8>>,
+    /// Non-empty when this row was preserved as an offline sync conflict copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_label: Option<String>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
     /// Last mutation timestamp.
     pub updated_at: DateTime<Utc>,
+}
+
+/// Aggregated chunk & shard health summary for a vault.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeHealthSummary {
+    /// Total chunks across all files in the vault.
+    pub total_chunks: usize,
+    /// Chunks with fewer healthy shards than required `K`.
+    pub at_risk_chunks: usize,
+    /// Total shard pointers tracked.
+    pub total_shards: usize,
+    /// Healthy shards verified uploaded.
+    pub healthy_shards: usize,
+    /// Shards currently missing on providers.
+    pub missing_shards: usize,
+    /// Shards failing BLAKE3 verification.
+    pub corrupted_shards: usize,
+    /// Shards awaiting upload completion or GC.
+    pub pending_shards: usize,
 }
 
 /// An immutable version of a file's content.

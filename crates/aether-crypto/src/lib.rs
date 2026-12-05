@@ -26,6 +26,7 @@ mod engine;
 mod hygiene;
 mod kdf;
 mod metadata;
+mod recovery;
 
 pub use engine::{
     decrypt_chunk_v1, decrypt_chunk_v2, decrypt_chunk_v3, encrypt_chunk_v1, encrypt_chunk_v2,
@@ -36,6 +37,10 @@ pub use hygiene::{lock_memory_best_effort, UnlockedVolumeKey};
 pub use kdf::{derive_master_key, master_key_fingerprint, KdfParams, MasterKey};
 pub use metadata::{
     open_metadata, open_thumbnail_v1, seal_metadata, seal_thumbnail_v1, THUMBNAIL_CHUNK_INDEX,
+};
+pub use recovery::{
+    derive_offline_pin_key, generate_recovery_kit, open_offline_pin_chunk,
+    seal_offline_pin_chunk, unwrap_recovery_kit, GeneratedRecoveryKit,
 };
 
 /// AES-GCM nonce length used by every envelope version.

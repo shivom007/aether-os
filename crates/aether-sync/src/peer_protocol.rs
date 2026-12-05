@@ -102,6 +102,20 @@ pub struct PairRequest {
     pub device_name: String,
     /// Base64 HMAC-SHA256(`pairing_secret`, `"pairing_id|device_id|device_name"`).
     pub proof_b64: String,
+    /// Optional provenance label indicating which already-trusted device initiated pairing.
+    #[serde(default)]
+    pub paired_via: Option<String>,
+}
+
+/// Response returned by `POST /peer/pairing-sessions` when a trusted phone requests a Desktop pairing code.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DelegatedPairingResponse {
+    /// Compact single-use `aether-pair://...` URI targeting Desktop.
+    pub pairing_uri: String,
+    /// RFC 3339 expiration timestamp.
+    pub expires_at: String,
+    /// Friendly Desktop hostname.
+    pub desktop_name: String,
 }
 
 /// Encrypted envelope returned by Desktop `POST /peer/pair`.
@@ -338,6 +352,18 @@ impl PeerClient {
         device_id: &str,
         device_name: &str,
     ) -> Result<(PairResponseBundle, String), SyncError> {
+        self.pair_with_peer_via(payload, device_id, device_name, None)
+            .await
+    }
+
+    /// Execute one-time encrypted QR pairing (`POST /peer/pair`) with optional `paired_via` provenance.
+    pub async fn pair_with_peer_via(
+        &self,
+        payload: &PairingPayload,
+        device_id: &str,
+        device_name: &str,
+        paired_via: Option<&str>,
+    ) -> Result<(PairResponseBundle, String), SyncError> {
         let secret = payload.secret_bytes()?;
         let proof_b64 =
             compute_pairing_proof(&secret, &payload.pairing_id, device_id, device_name)?;
@@ -346,6 +372,7 @@ impl PeerClient {
             device_id: device_id.to_owned(),
             device_name: device_name.to_owned(),
             proof_b64,
+            paired_via: paired_via.map(ToOwned::to_owned),
         };
         let url = format!("{}/peer/pair", payload.url.trim_end_matches('/'));
         let resp = self.http.post(url).json(&req).send().await?;
@@ -358,6 +385,27 @@ impl PeerClient {
         let bundle: PairResponseBundle =
             open_json_bundle(secret.as_ref(), &sealed.encrypted_bundle_b64)?;
         Ok((bundle, sealed.desktop_name))
+    }
+
+    /// Request a fresh delegated single-use QR pairing session from Desktop (`POST /peer/pairing-sessions`).
+    pub async fn request_delegated_pairing(
+        &self,
+        base_url: &str,
+        device_token: &str,
+    ) -> Result<DelegatedPairingResponse, SyncError> {
+        let url = format!("{}/peer/pairing-sessions", base_url.trim_end_matches('/'));
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(device_token)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let message = resp.text().await.unwrap_or_default();
+            return Err(SyncError::Api { status, message });
+        }
+        Ok(resp.json().await?)
     }
 
     /// Perform symmetric two-way catalog & provider sync (`POST /peer/sync`).

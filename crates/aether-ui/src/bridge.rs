@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use aether_domain::{
-    CryptoVersion, File, Folder, Job, MediaMetadata, ProviderKind, Volume, VolumeId, VolumeKind,
+    CryptoVersion, File, Folder, Job, MediaMetadata, ProviderKind, Volume, VolumeHealthSummary,
+    VolumeId, VolumeKind,
 };
 use secrecy::SecretString;
 use tokio::sync::{mpsc, watch};
@@ -245,6 +246,50 @@ pub enum UiCommand {
     },
     /// Sync catalog and providers with paired mobile peers and refresh local state.
     SyncPeers,
+    /// Pin or unpin a file for encrypted offline access.
+    SetFilePinned {
+        /// Target file row id.
+        file_id: i64,
+        /// Desired pin state.
+        pinned: bool,
+    },
+    /// Query chunk/shard redundancy health metrics for `volume_id`.
+    LoadVolumeHealth {
+        /// Target volume id.
+        volume_id: VolumeId,
+    },
+    /// Generate (or rotate) a zero-knowledge recovery kit wrapping `volume_id`'s VMK.
+    GenerateRecoveryKit {
+        /// Target unlocked volume id.
+        volume_id: VolumeId,
+    },
+    /// Check whether `volume_id` has a recovery kit stored in the catalog.
+    CheckVolumeHasRecoveryKit {
+        /// Target volume id.
+        volume_id: VolumeId,
+    },
+    /// Unlock `volume_id` using a recovery key (`AETH-XXXX-...`).
+    RecoverVolumeWithKit {
+        /// Target volume id.
+        volume_id: VolumeId,
+        /// Printable recovery key string.
+        recovery_key: String,
+        /// Whether to cache the recovered VMK in OS keychain.
+        remember_in_keychain: bool,
+    },
+    /// Re-encode and migrate all chunks of `volume_id` across storage topologies.
+    MigrateVolumeStorage {
+        /// Target volume id.
+        volume_id: VolumeId,
+        /// Target volume kind (`Standard` or `Enterprise`).
+        kind: VolumeKind,
+        /// Target provider id (`Some` for `Enterprise`).
+        target_provider_id: Option<i64>,
+        /// Target data shard count (`K`).
+        data_shards: u16,
+        /// Target parity shard count (`M`).
+        parity_shards: u16,
+    },
 }
 
 /// Active single-use QR pairing session summary.
@@ -267,6 +312,8 @@ pub struct UiPairedDevice {
     pub last_seen_at: Option<String>,
     /// Whether this device has been revoked.
     pub revoked: bool,
+    /// Optional trust delegation provenance (e.g. `"Paired via OnePlus 12"`).
+    pub paired_via: Option<String>,
 }
 
 /// Snapshot of the embedded Tailscale/LAN peer sync server & paired devices.
@@ -504,6 +551,42 @@ pub enum UiEvent {
     CatalogSynced,
     /// Desktop-initiated peer sync completed.
     PeerSyncFinished,
+    /// Restore and focus the hidden desktop window (e.g., from system tray or duplicate launch).
+    RestoreWindow,
+    /// Terminate the desktop process cleanly (e.g., from system tray Quit).
+    QuitApp,
+    /// Updated set of file row ids pinned for offline encrypted access.
+    PinnedFilesUpdated(Vec<i64>),
+    /// Aggregated chunk & shard health metrics loaded for a volume.
+    VolumeHealthLoaded {
+        /// Target volume id.
+        volume_id: VolumeId,
+        /// Redundancy summary.
+        summary: VolumeHealthSummary,
+    },
+    /// Whether `volume_id` has a recovery kit stored in the catalog.
+    RecoveryKitStatus {
+        /// Target volume id.
+        volume_id: VolumeId,
+        /// True when a recovery kit exists.
+        has_kit: bool,
+    },
+    /// Newly generated printable recovery kit key for `volume_id`.
+    RecoveryKitGenerated {
+        /// Target volume id.
+        volume_id: VolumeId,
+        /// Vault name for presentation.
+        volume_name: String,
+        /// Secret key (`AETH-XXXX-...`).
+        recovery_key: String,
+    },
+    /// Storage topology migration finished for `volume_id`.
+    StorageMigrationCompleted {
+        /// Target volume id.
+        volume_id: VolumeId,
+        /// Number of chunks migrated.
+        migrated_chunks: usize,
+    },
     /// User-facing notification toast.
     Toast {
         /// Severity.

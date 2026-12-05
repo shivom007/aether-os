@@ -1,11 +1,11 @@
 //! Volume repository operations.
 
-use aether_domain::{CryptoVersion, Volume, VolumeId, VolumeKind};
+use aether_domain::{CryptoVersion, ShardStatus, Volume, VolumeHealthSummary, VolumeId, VolumeKind};
 use sqlx::Row;
 
 use crate::{
-    now_rfc3339, parse_crypto_version, parse_dt, parse_volume_kind, to_u16, volume_kind_str,
-    AetherStore, StoreError,
+    now_rfc3339, parse_crypto_version, parse_dt, parse_shard_status, parse_volume_kind, to_u16,
+    volume_kind_str, AetherStore, StoreError,
 };
 
 /// Input parameters for creating a new volume.
@@ -175,5 +175,137 @@ impl AetherStore {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Update a volume's storage topology (`standard`/`enterprise`, target provider, `K`, `M`).
+    pub async fn update_volume_storage_profile(
+        &self,
+        id: &VolumeId,
+        kind: VolumeKind,
+        target_provider_id: Option<i64>,
+        data_shards: u16,
+        parity_shards: u16,
+    ) -> Result<Volume, StoreError> {
+        if kind == VolumeKind::Enterprise && target_provider_id.is_none() {
+            return Err(StoreError::Conflict(
+                "enterprise volume requires target_provider_id".into(),
+            ));
+        }
+        let now = now_rfc3339();
+        sqlx::query(
+            "UPDATE volumes
+             SET volume_type = ?, target_provider_id = ?, default_data_shards = ?,
+                 default_parity_shards = ?, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(volume_kind_str(kind))
+        .bind(target_provider_id)
+        .bind(i64::from(data_shards))
+        .bind(i64::from(parity_shards))
+        .bind(&now)
+        .bind(id.as_str())
+        .execute(&self.pool)
+        .await?;
+        self.get_volume(id).await
+    }
+
+    /// Aggregate chunk & shard redundancy health counts for `volume_id`.
+    pub async fn get_volume_health(
+        &self,
+        volume_id: &VolumeId,
+    ) -> Result<VolumeHealthSummary, StoreError> {
+        let chunk_rows = sqlx::query(
+            "SELECT c.id AS chunk_id, c.data_shards, s.status
+             FROM chunks c
+             JOIN file_versions fv ON fv.id = c.file_version_id
+             JOIN files f ON f.id = fv.file_id
+             LEFT JOIN shards s ON s.chunk_id = c.id
+             WHERE f.volume_id = ?
+             ORDER BY c.id ASC",
+        )
+        .bind(volume_id.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut summary = VolumeHealthSummary::default();
+        let mut current_chunk_id: Option<i64> = None;
+        let mut current_k: usize = 0;
+        let mut current_healthy: usize = 0;
+
+        for row in chunk_rows {
+            let chunk_id: i64 = row.try_get("chunk_id")?;
+            let k = usize::from(to_u16(row.try_get("data_shards")?, "data_shards")?);
+            if current_chunk_id != Some(chunk_id) {
+                if current_chunk_id.is_some() && current_healthy < current_k {
+                    summary.at_risk_chunks += 1;
+                }
+                summary.total_chunks += 1;
+                current_chunk_id = Some(chunk_id);
+                current_k = k;
+                current_healthy = 0;
+            }
+            if let Ok(Some(status_str)) = row.try_get::<Option<String>, _>("status") {
+                summary.total_shards += 1;
+                match parse_shard_status(&status_str)? {
+                    ShardStatus::Healthy => {
+                        summary.healthy_shards += 1;
+                        current_healthy += 1;
+                    }
+                    ShardStatus::Missing => summary.missing_shards += 1,
+                    ShardStatus::Corrupted => summary.corrupted_shards += 1,
+                    ShardStatus::Pending => summary.pending_shards += 1,
+                }
+            }
+        }
+        if current_chunk_id.is_some() && current_healthy < current_k {
+            summary.at_risk_chunks += 1;
+        }
+        Ok(summary)
+    }
+
+    /// Persist (or replace) a wrapped recovery kit blob for `volume_id`.
+    pub async fn upsert_recovery_kit(
+        &self,
+        volume_id: &VolumeId,
+        wrapped_vmk: &[u8],
+        salt: &[u8],
+    ) -> Result<(), StoreError> {
+        let now = now_rfc3339();
+        sqlx::query(
+            "INSERT INTO recovery_kits (volume_id, wrapped_vmk, salt, created_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(volume_id) DO UPDATE SET
+                 wrapped_vmk = excluded.wrapped_vmk,
+                 salt = excluded.salt,
+                 created_at = excluded.created_at",
+        )
+        .bind(volume_id.as_str())
+        .bind(wrapped_vmk)
+        .bind(salt)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Fetch the stored recovery kit `(wrapped_vmk, salt, created_at)` for `volume_id`, if any.
+    pub async fn get_recovery_kit(
+        &self,
+        volume_id: &VolumeId,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>, String)>, StoreError> {
+        let row = sqlx::query(
+            "SELECT wrapped_vmk, salt, created_at FROM recovery_kits WHERE volume_id = ?",
+        )
+        .bind(volume_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(r) => Ok(Some((
+                r.try_get("wrapped_vmk")?,
+                r.try_get("salt")?,
+                r.try_get("created_at")?,
+            ))),
+            None => Ok(None),
+        }
     }
 }

@@ -4,15 +4,87 @@
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
+use aes_gcm::{
+    aead::{Aead, KeyInit, Payload},
+    Aes256Gcm, Nonce,
+};
 use aether_domain::ProviderKind;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
+use hkdf::Hkdf;
+use rand::{rngs::OsRng, RngCore};
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, RANGE};
 use reqwest::StatusCode;
+use sha2::Sha256;
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 use crate::{ByteStream, HealthReport, ProviderError, StorageProvider, UploadReceipt};
+
+/// Header indicating the HTTP blob payload is AES-256-GCM transport-encrypted under `auth_token`.
+pub const PEER_BLOB_ENC_HEADER: &str = "x-aether-peer-enc";
+/// Client capability header advertising support for transport-encrypted blob responses.
+pub const PEER_BLOB_ACCEPT_ENC_HEADER: &str = "x-aether-accept-peer-enc";
+const PEER_BLOB_NONCE_LEN: usize = 12;
+
+fn derive_peer_blob_wire_key(auth_token: &str) -> Result<Zeroizing<[u8; 32]>, ProviderError> {
+    let hk = Hkdf::<Sha256>::new(None, auth_token.as_bytes());
+    let mut key = Zeroizing::new([0u8; 32]);
+    hk.expand(b"aether:peer:blob-wire:v1", key.as_mut())
+        .map_err(|_| ProviderError::Auth("failed to derive peer transport key".into()))?;
+    Ok(key)
+}
+
+/// Encrypt a shard payload for HTTP LAN/Tailscale transport (`[12B nonce || CT || 16B tag]`).
+pub fn seal_peer_transport_blob(
+    auth_token: &str,
+    shard_name: &str,
+    plain: &[u8],
+) -> Result<Vec<u8>, ProviderError> {
+    let key = derive_peer_blob_wire_key(auth_token)?;
+    let mut nonce = [0u8; PEER_BLOB_NONCE_LEN];
+    OsRng.fill_bytes(&mut nonce);
+    let cipher = Aes256Gcm::new(key.as_ref().into());
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: plain,
+                aad: shard_name.as_bytes(),
+            },
+        )
+        .map_err(|_| ProviderError::Network("failed to encrypt peer transport blob".into()))?;
+    let mut out = Vec::with_capacity(PEER_BLOB_NONCE_LEN + ct.len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Decrypt an HTTP peer transport blob sealed by [`seal_peer_transport_blob`].
+pub fn open_peer_transport_blob(
+    auth_token: &str,
+    shard_name: &str,
+    sealed: &[u8],
+) -> Result<Vec<u8>, ProviderError> {
+    if sealed.len() < PEER_BLOB_NONCE_LEN + 16 {
+        return Err(ProviderError::Network(
+            "peer transport blob truncated".into(),
+        ));
+    }
+    let key = derive_peer_blob_wire_key(auth_token)?;
+    let (nonce, ct) = sealed.split_at(PEER_BLOB_NONCE_LEN);
+    let cipher = Aes256Gcm::new(key.as_ref().into());
+    cipher
+        .decrypt(
+            Nonce::from_slice(nonce),
+            Payload {
+                msg: ct,
+                aad: shard_name.as_bytes(),
+            },
+        )
+        .map_err(|_| ProviderError::Auth("peer transport blob authentication failed".into()))
+}
 
 /// Authenticated HTTP/Range storage provider backed by a paired Desktop peer.
 #[derive(Debug, Clone)]
@@ -112,13 +184,15 @@ impl StorageProvider for RemotePeerProvider {
         }
 
         let written = buf.len() as u64;
+        let wire_body = seal_peer_transport_blob(&self.auth_token, shard_name, &buf)?;
         let url = self.blob_url(shard_name);
         let req = self
             .client
             .put(&url)
             .header(AUTHORIZATION, self.bearer())
-            .header(CONTENT_LENGTH, written)
-            .body(Bytes::from(buf))
+            .header(PEER_BLOB_ENC_HEADER, "1")
+            .header(CONTENT_LENGTH, wire_body.len() as u64)
+            .body(Bytes::from(wire_body))
             .send();
 
         let resp = tokio::select! {
@@ -145,10 +219,13 @@ impl StorageProvider for RemotePeerProvider {
     ) -> Result<ByteStream, ProviderError> {
         let url = self.blob_url(provider_file_id);
         let mut builder = self.client.get(&url).header(AUTHORIZATION, self.bearer());
+        let allow_enc = range.is_none();
         if let Some(r) = range {
             if r.end > r.start {
                 builder = builder.header(RANGE, format!("bytes={}-{}", r.start, r.end - 1));
             }
+        } else {
+            builder = builder.header(PEER_BLOB_ACCEPT_ENC_HEADER, "1");
         }
 
         let resp = tokio::select! {
@@ -159,6 +236,25 @@ impl StorageProvider for RemotePeerProvider {
 
         if !resp.status().is_success() {
             return Err(map_status(resp.status(), provider_file_id));
+        }
+
+        let is_encrypted = allow_enc
+            && resp
+                .headers()
+                .get(PEER_BLOB_ENC_HEADER)
+                .and_then(|v| v.to_str().ok())
+                == Some("1");
+
+        if is_encrypted {
+            let sealed = resp
+                .bytes()
+                .await
+                .map_err(|e| ProviderError::Network(e.to_string()))?;
+            let plain = open_peer_transport_blob(&self.auth_token, provider_file_id, &sealed)?;
+            return Ok(crate::bytes_to_stream(
+                Bytes::from(plain),
+                crate::DEFAULT_STREAM_FRAME_BYTES,
+            ));
         }
 
         let byte_stream = resp

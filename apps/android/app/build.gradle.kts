@@ -49,10 +49,28 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            val storePath = System.getenv("AETHER_KEYSTORE_PATH")
+            if (!storePath.isNullOrBlank()) {
+                storeFile = file(storePath)
+                storePassword = System.getenv("AETHER_KEYSTORE_PASS") ?: ""
+                keyAlias = System.getenv("AETHER_KEY_ALIAS") ?: "aether"
+                keyPassword = System.getenv("AETHER_KEY_PASS") ?: ""
+            }
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfig = if (!System.getenv("AETHER_KEYSTORE_PATH").isNullOrBlank()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
     buildFeatures {
@@ -99,9 +117,10 @@ dependencies {
     implementation(libs.retrofit.converter.gson)
     implementation(libs.okhttp.logging.interceptor)
 
-    // Security (for JWT storage)
+    // Security (for Keystore + Biometrics)
     implementation(libs.androidx.security.crypto)
-    
+    implementation(libs.androidx.biometric)
+
     // Background Tasks
     implementation(libs.androidx.work.runtime.ktx)
     

@@ -33,7 +33,10 @@ pub use local::LocalFsProvider;
 pub use oauth::{
     exchange_oauth_code, start_pkce_loopback, OAuthFlowHandle, OAuthProviderKind, PkceChallenge,
 };
-pub use remote_peer::RemotePeerProvider;
+pub use remote_peer::{
+    open_peer_transport_blob, seal_peer_transport_blob, RemotePeerProvider,
+    PEER_BLOB_ACCEPT_ENC_HEADER, PEER_BLOB_ENC_HEADER,
+};
 pub use resilience::ManagedProvider;
 pub use s3::S3Provider;
 

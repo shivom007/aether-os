@@ -125,6 +125,7 @@ fn row_to_file(row: &sqlx::sqlite::SqliteRow) -> Result<File, StoreError> {
         fingerprint: row.try_get("fingerprint")?,
         media_metadata,
         encrypted_meta: row.try_get("encrypted_meta")?,
+        conflict_label: row.try_get("conflict_label").ok().flatten(),
         created_at: parse_dt(&created_str)?,
         updated_at: parse_dt(&updated_str)?,
     })
@@ -570,5 +571,53 @@ impl AetherStore {
         .fetch_all(&self.pool)
         .await?;
         Ok(ids)
+    }
+
+    /// List all file rows belonging to `volume_id` ordered by creation time.
+    pub async fn list_volume_files(&self, volume_id: &VolumeId) -> Result<Vec<File>, StoreError> {
+        let rows = sqlx::query("SELECT * FROM files WHERE volume_id = ? ORDER BY id ASC")
+            .bind(volume_id.as_str())
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(row_to_file).collect()
+    }
+
+    /// Mark or unmark a file as pinned for persistent offline playback.
+    pub async fn set_file_pinned(&self, file_id: i64, pinned: bool) -> Result<(), StoreError> {
+        if pinned {
+            let now = now_rfc3339();
+            sqlx::query(
+                "INSERT INTO pinned_files (file_id, pinned_at) VALUES (?, ?)
+                 ON CONFLICT(file_id) DO UPDATE SET pinned_at = excluded.pinned_at",
+            )
+            .bind(file_id)
+            .bind(&now)
+            .execute(&self.pool)
+            .await?;
+        } else {
+            sqlx::query("DELETE FROM pinned_files WHERE file_id = ?")
+                .bind(file_id)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Return all file row ids currently pinned for offline access.
+    pub async fn list_pinned_file_ids(&self) -> Result<Vec<i64>, StoreError> {
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT file_id FROM pinned_files ORDER BY file_id ASC")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(ids)
+    }
+
+    /// Check whether `file_id` is pinned for offline access.
+    pub async fn is_file_pinned(&self, file_id: i64) -> Result<bool, StoreError> {
+        let found: Option<i64> =
+            sqlx::query_scalar("SELECT file_id FROM pinned_files WHERE file_id = ?")
+                .bind(file_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(found.is_some())
     }
 }

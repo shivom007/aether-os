@@ -5,11 +5,12 @@ on:
   push:
     branches:
       - main
+      - feature/enterprise-vaults
   workflow_call:
 
 jobs:
   check:
-    name: Typecheck and Test
+    name: Web & API Typecheck and Test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -43,3 +44,71 @@ jobs:
 
       - name: Run checks
         run: pnpm check
+
+  rust-workspace:
+    name: Rust Clippy & Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libgtk-3-dev libxkbcommon-dev libwayland-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Enforce strict workspace clippy lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run full workspace unit, integration & property tests
+        run: cargo test --workspace
+
+  android-app:
+    name: Android Unit Tests & Debug APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install Android NDK 30.0.14904198 & CMake
+        uses: android-actions/setup-android@v3
+      - run: |
+          sdkmanager "ndk;30.0.14904198"
+
+      - name: Install Rust & Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Cache Gradle & Cargo
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run Android unit tests & assemble debug APK
+        working-directory: apps/android
+        env:
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/30.0.14904198
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon

@@ -1,6 +1,7 @@
 //! Dynamic appearance presets, typography tokens & Iced 0.13 style helpers.
 
 use std::path::Path;
+#[cfg(not(test))]
 use std::sync::{OnceLock, RwLock};
 
 use iced::overlay::menu;
@@ -335,8 +336,12 @@ impl std::fmt::Display for CornerPreset {
     }
 }
 
-/// Persistent user customization for theme, accent, typography, and corners.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+const fn default_true() -> bool {
+    true
+}
+
+/// Persistent user customization for theme, accent, typography, corners, and tray behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearanceSettings {
     /// Surface & canvas theme preset.
@@ -353,6 +358,24 @@ pub struct AppearanceSettings {
     pub font_size: FontSizePreset,
     /// Corner radius preset.
     pub corners: CornerPreset,
+    /// Minimize to the system tray instead of exiting when clicking the window close button.
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+}
+
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::default(),
+            accent: AccentPreset::default(),
+            font_family: FontFamilyPreset::default(),
+            font_style: FontStylePreset::default(),
+            font_weight: FontWeightPreset::default(),
+            font_size: FontSizePreset::default(),
+            corners: CornerPreset::default(),
+            minimize_to_tray: true,
+        }
+    }
 }
 
 impl AppearanceSettings {
@@ -648,25 +671,40 @@ impl UiPalette {
     }
 }
 
+#[cfg(not(test))]
 static ACTIVE_APPEARANCE: OnceLock<RwLock<AppearanceSettings>> = OnceLock::new();
 
+#[cfg(not(test))]
 fn active_cell() -> &'static RwLock<AppearanceSettings> {
     ACTIVE_APPEARANCE.get_or_init(|| RwLock::new(AppearanceSettings::default()))
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_ACTIVE_APPEARANCE: std::cell::Cell<AppearanceSettings> =
+        std::cell::Cell::new(AppearanceSettings::default());
+}
+
 /// Update the active UI appearance snapshot used by style closures and text helpers.
 pub fn set_active_appearance(settings: AppearanceSettings) {
+    #[cfg(not(test))]
     if let Ok(mut guard) = active_cell().write() {
         *guard = settings;
     }
+    #[cfg(test)]
+    TEST_ACTIVE_APPEARANCE.with(|cell| cell.set(settings));
 }
 
 /// Read the active UI appearance snapshot.
 pub fn active_appearance() -> AppearanceSettings {
-    active_cell()
-        .read()
-        .map(|g| *g)
-        .unwrap_or_default()
+    #[cfg(not(test))]
+    {
+        active_cell().read().map(|g| *g).unwrap_or_default()
+    }
+    #[cfg(test)]
+    {
+        TEST_ACTIVE_APPEARANCE.with(|cell| cell.get())
+    }
 }
 
 /// Resolve the active [`UiPalette`] from the current appearance settings.

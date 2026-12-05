@@ -7,6 +7,8 @@ import com.aetheros.nativebridge.DesktopStatus
 import com.aetheros.nativebridge.EngineFile
 import com.aetheros.nativebridge.EngineProvider
 import com.aetheros.nativebridge.EngineVolume
+import com.aetheros.nativebridge.RecoveryKitResult
+import com.aetheros.nativebridge.VolumeHealth
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,6 +34,12 @@ class VolumesViewModel @Inject constructor(
     private val _statusBanner = MutableStateFlow<String?>(null)
     val statusBanner: StateFlow<String?> = _statusBanner
 
+    private val _generatedRecoveryKit = MutableStateFlow<RecoveryKitResult?>(null)
+    val generatedRecoveryKit: StateFlow<RecoveryKitResult?> = _generatedRecoveryKit
+
+    private val _vaultHealthTarget = MutableStateFlow<Pair<EngineVolume, VolumeHealth?>?>(null)
+    val vaultHealthTarget: StateFlow<Pair<EngineVolume, VolumeHealth?>?> = _vaultHealthTarget
+
     init {
         refresh(tryPeerSync = true)
     }
@@ -49,6 +57,10 @@ class VolumesViewModel @Inject constructor(
     fun clearBanner() {
         _statusBanner.value = null
     }
+
+    fun hasBiometricKey(volumeId: String): Boolean = vaultRepo.hasBiometricKey(volumeId)
+
+    suspend fun hasRecoveryKit(volumeId: String): Boolean = vaultRepo.hasRecoveryKit(volumeId)
 
     fun createVault(
         name: String,
@@ -71,16 +83,105 @@ class VolumesViewModel @Inject constructor(
         }
     }
 
-    fun unlockVault(volumeId: String, passphrase: String, onSuccess: () -> Unit) {
+    fun unlockVault(
+        volumeId: String,
+        passphrase: String,
+        rememberBiometric: Boolean = false,
+        onSuccess: () -> Unit
+    ) {
         viewModelScope.launch {
             _isBusy.value = true
             _dialogError.value = null
-            val res = vaultRepo.unlockVolume(volumeId, passphrase)
+            val res = vaultRepo.unlockVolumeWithRemember(volumeId, passphrase, rememberBiometric)
             _isBusy.value = false
             res.onSuccess {
                 onSuccess()
             }.onFailure { err ->
                 _dialogError.value = err.message ?: "Incorrect passphrase"
+            }
+        }
+    }
+
+    fun unlockBiometrically(volumeId: String, onSuccess: () -> Unit) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            _dialogError.value = null
+            val res = vaultRepo.unlockVolumeBiometrically(volumeId)
+            _isBusy.value = false
+            res.onSuccess {
+                onSuccess()
+            }.onFailure { err ->
+                _dialogError.value = err.message ?: "Biometric unlock failed"
+            }
+        }
+    }
+
+    fun recoverWithKey(volumeId: String, recoveryKey: String, onSuccess: () -> Unit) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            _dialogError.value = null
+            val res = vaultRepo.recoverVolume(volumeId, recoveryKey)
+            _isBusy.value = false
+            res.onSuccess {
+                onSuccess()
+            }.onFailure { err ->
+                _dialogError.value = err.message ?: "Invalid recovery key"
+            }
+        }
+    }
+
+    fun generateRecoveryKit(volumeId: String) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            val res = vaultRepo.generateRecoveryKit(volumeId)
+            _isBusy.value = false
+            res.onSuccess { kit ->
+                _generatedRecoveryKit.value = kit
+            }.onFailure { err ->
+                _statusBanner.value = err.message ?: "Failed to generate recovery kit"
+            }
+        }
+    }
+
+    fun dismissRecoveryKit() {
+        _generatedRecoveryKit.value = null
+    }
+
+    fun inspectVaultHealth(vault: EngineVolume) {
+        viewModelScope.launch {
+            _vaultHealthTarget.value = vault to null
+            val res = vaultRepo.getVolumeHealth(vault.id)
+            res.onSuccess { h ->
+                _vaultHealthTarget.value = vault to h
+            }.onFailure { err ->
+                _vaultHealthTarget.value = null
+                _statusBanner.value = err.message ?: "Failed to check health"
+            }
+        }
+    }
+
+    fun dismissVaultHealth() {
+        _vaultHealthTarget.value = null
+    }
+
+    fun migrateStorage(
+        volumeId: String,
+        kind: String,
+        targetProviderId: Long,
+        dataShards: Int,
+        parityShards: Int,
+        onDone: () -> Unit
+    ) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            _dialogError.value = null
+            val res = vaultRepo.migrateVolumeStorage(volumeId, kind, targetProviderId, dataShards, parityShards)
+            _isBusy.value = false
+            res.onSuccess { count ->
+                _statusBanner.value = "Migrated $count encrypted chunk(s)"
+                onDone()
+            }.onFailure { err ->
+                _dialogError.value = err.message ?: "Migration failed"
             }
         }
     }

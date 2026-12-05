@@ -107,8 +107,9 @@ fn subscriptions(state: &AppState) -> Subscription<Message> {
     let evt_sub = Subscription::run_with_id("engine-events", event_subscription_stream());
     let xfer_sub = Subscription::run_with_id("transfer-watch", transfer_subscription_stream());
     let media_sub = Subscription::run_with_id("media-frame", media_frame_subscription_stream());
+    let close_sub = iced::window::close_requests().map(Message::WindowCloseRequested);
 
-    let mut subs = vec![event_sub, evt_sub, xfer_sub, media_sub];
+    let mut subs = vec![event_sub, evt_sub, xfer_sub, media_sub, close_sub];
     if !state.toasts.is_empty() {
         subs.push(iced::time::every(Duration::from_millis(500)).map(|_| Message::ExpireToasts));
     }
@@ -143,6 +144,7 @@ pub fn run_desktop_app(channels: UiChannels, db_display_path: String) -> iced::R
     iced::application("Aether-OS", AppState::update, views::view)
         .theme(|state| theme::app_theme(&state.appearance))
         .subscription(subscriptions)
+        .exit_on_close_request(false)
         .window(iced::window::Settings {
             size: Size::new(1280.0, 820.0),
             min_size: Some(Size::new(960.0, 620.0)),

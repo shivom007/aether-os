@@ -11,11 +11,13 @@ workspace = true
 
 [dependencies]
 aether-domain.workspace = true
+aes-gcm.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 futures.workspace = true
+hkdf.workspace = true
 object_store.workspace = true
 rand.workspace = true
 reqwest.workspace = true
@@ -27,6 +29,7 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 urlencoding.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -1,7 +1,15 @@
 package com.aetheros.ui.screens
 
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -9,7 +17,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.*
@@ -17,10 +27,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
+import com.aetheros.nativebridge.BiometricAuthHelper
 import com.aetheros.ui.components.CloudyCard
 import com.aetheros.ui.components.StatusDot
 import com.aetheros.ui.theme.AccentPreset
@@ -31,8 +46,12 @@ import com.aetheros.ui.theme.FontStylePreset
 import com.aetheros.ui.theme.FontWeightPreset
 import com.aetheros.ui.theme.LocalAetherPalette
 import com.aetheros.ui.theme.ThemeMode
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -40,8 +59,12 @@ fun SettingsScreen(
     viewModel: SettingsViewModel = hiltViewModel()
 ) {
     val palette = LocalAetherPalette.current
+    val context = LocalContext.current
     val appearance by viewModel.appearance.collectAsState()
     val desktopStatus by viewModel.desktopStatus.collectAsState()
+    val pairedPeers by viewModel.pairedPeers.collectAsState()
+    val generatedPairing by viewModel.generatedPairing.collectAsState()
+    val peerHostEnabled by viewModel.peerHostEnabled.collectAsState()
     val engineInfo by viewModel.engineInfo.collectAsState()
     val providers by viewModel.providers.collectAsState()
     val syncBusy by viewModel.syncBusy.collectAsState()
@@ -49,6 +72,14 @@ fun SettingsScreen(
     val syncError by viewModel.syncError.collectAsState()
 
     var pairingInput by remember { mutableStateOf("") }
+    var preferDirectPairing by remember { mutableStateOf(false) }
+    var biometricNote by remember { mutableStateOf<String?>(null) }
+
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        viewModel.togglePeerHostService(context, true)
+    }
 
     val qrLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
         val contents = result.contents
@@ -205,6 +236,135 @@ fun SettingsScreen(
                     }
                     if (!syncError.isNullOrBlank()) {
                         Text(syncError ?: "", style = MaterialTheme.typography.bodySmall, color = palette.danger)
+                    }
+
+                    HorizontalDivider(color = palette.divider)
+
+                    Text("Pair another device (Hybrid)", style = MaterialTheme.typography.titleSmall, color = palette.text)
+                    Text(
+                        "Mint a single-use 2-minute QR to authorize another phone or PC via Desktop (when online) or directly over Phone-to-Phone Tailscale.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.fog
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OptionChip(
+                            label = "Auto (Desktop or Direct)",
+                            selected = !preferDirectPairing,
+                            onClick = { preferDirectPairing = false }
+                        )
+                        OptionChip(
+                            label = "Direct Phone-to-Phone",
+                            selected = preferDirectPairing,
+                            onClick = { preferDirectPairing = true }
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            biometricNote = null
+                            BiometricAuthHelper.authenticate(
+                                context = context,
+                                title = "Authorize new device",
+                                subtitle = "Verify fingerprint or device PIN to export a pairing QR",
+                                onSuccess = { viewModel.generateDevicePairingCode(preferDirectPairing) },
+                                onError = { msg -> biometricNote = msg }
+                            )
+                        },
+                        enabled = !syncBusy,
+                        shape = RoundedCornerShape(palette.cornerControl),
+                        border = BorderStroke(1.dp, palette.accent),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Fingerprint, contentDescription = null, modifier = Modifier.size(16.dp), tint = palette.accentText)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Pair additional device (Biometric)", color = palette.accentText)
+                    }
+
+                    if (!biometricNote.isNullOrBlank()) {
+                        Text(biometricNote ?: "", style = MaterialTheme.typography.bodySmall, color = palette.danger)
+                    }
+
+                    generatedPairing?.let { gp ->
+                        Surface(
+                            shape = RoundedCornerShape(palette.cornerControl),
+                            color = palette.surfaceWell,
+                            border = BorderStroke(1.dp, palette.border),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = if (gp.mode == "desktop_delegated") {
+                                        "Trusted via Desktop: ${gp.hostName}"
+                                    } else {
+                                        "Direct Phone-to-Phone: ${gp.hostName}"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = palette.accentText
+                                )
+                                QrCodeImage(
+                                    content = gp.pairingUri,
+                                    modifier = Modifier.size(180.dp)
+                                )
+                                Text(
+                                    text = "Expires ${gp.expiresAt.take(19)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.fog
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            cm?.setPrimaryClip(ClipData.newPlainText("Pairing code", gp.pairingUri))
+                                            biometricNote = null
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(palette.cornerControl)
+                                    ) {
+                                        Icon(Icons.Default.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Copy URI")
+                                    }
+                                    TextButton(onClick = { viewModel.clearGeneratedPairingCode() }) {
+                                        Text("Dismiss", color = palette.fog)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (pairedPeers.isNotEmpty()) {
+                        HorizontalDivider(color = palette.divider)
+                        Text("Paired devices", style = MaterialTheme.typography.titleSmall, color = palette.text)
+                        pairedPeers.forEach { peer ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(peer.deviceName, style = MaterialTheme.typography.bodyMedium, color = palette.text)
+                                    StatusDot(
+                                        color = if (peer.revoked) palette.danger else palette.accent,
+                                        label = peer.pairedVia ?: if (peer.revoked) "Revoked" else "Paired"
+                                    )
+                                }
+                                if (!peer.revoked) {
+                                    TextButton(onClick = { viewModel.revokePairedPeer(peer.deviceId) }) {
+                                        Text("Revoke", color = palette.danger)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -392,6 +552,34 @@ fun SettingsScreen(
                             color = palette.fog
                         )
                     }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                "Keep phone-local vaults reachable when screen is off",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.text
+                            )
+                            Text(
+                                "Runs a low-power foreground sync service so Desktop and peer phones can fetch local shards.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.fog
+                            )
+                        }
+                        Switch(
+                            checked = peerHostEnabled,
+                            onCheckedChange = { enabled ->
+                                if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                } else {
+                                    viewModel.togglePeerHostService(context, enabled)
+                                }
+                            }
+                        )
+                    }
                     OutlinedButton(
                         onClick = { viewModel.lockAllVaults() },
                         shape = RoundedCornerShape(palette.cornerControl),
@@ -405,6 +593,44 @@ fun SettingsScreen(
                     Text("Aether-OS Android 0.1.0", style = MaterialTheme.typography.bodySmall, color = palette.fog)
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun QrCodeImage(content: String, modifier: Modifier = Modifier) {
+    val bmpState by produceState<ImageBitmap?>(initialValue = null, content) {
+        value = withContext(Dispatchers.Default) {
+            runCatching {
+                val size = 512
+                val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, size, size)
+                val pixels = IntArray(size * size)
+                for (y in 0 until size) {
+                    val rowOffset = y * size
+                    for (x in 0 until size) {
+                        pixels[rowOffset + x] = if (matrix.get(x, y)) android.graphics.Color.BLACK else android.graphics.Color.WHITE
+                    }
+                }
+                Bitmap.createBitmap(pixels, size, size, Bitmap.Config.ARGB_8888).asImageBitmap()
+            }.getOrNull()
+        }
+    }
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color.White)
+            .padding(8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        val img = bmpState
+        if (img != null) {
+            Image(
+                bitmap = img,
+                contentDescription = "Pairing QR Code",
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            CircularProgressIndicator(modifier = Modifier.size(28.dp))
         }
     }
 }

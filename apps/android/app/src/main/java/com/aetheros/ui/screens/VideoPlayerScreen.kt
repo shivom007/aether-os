@@ -8,6 +8,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -150,6 +151,11 @@ fun VideoPlayerScreen(
         }
     }
 
+    val isAudio = remember(fileName) {
+        val lower = fileName.lowercase()
+        listOf(".mp3", ".wav", ".flac", ".ogg", ".aac", ".m4a", ".opus").any { lower.endsWith(it) }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -189,7 +195,7 @@ fun VideoPlayerScreen(
                     CircularProgressIndicator(color = Color.White)
                     Spacer(modifier = Modifier.height(12.dp))
                     Text(
-                        text = "Decrypting and buffering video...",
+                        text = "Decrypting and buffering media...",
                         color = Color.White,
                         style = MaterialTheme.typography.bodyMedium
                     )
@@ -213,20 +219,58 @@ fun VideoPlayerScreen(
                 }
             } else {
                 exoPlayer?.let { player ->
-                    AndroidView(
-                        factory = { ctx ->
-                            PlayerView(ctx).apply {
-                                this.player = player
-                                useController = true
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        AndroidView(
+                            factory = { ctx ->
+                                PlayerView(ctx).apply {
+                                    this.player = player
+                                    useController = true
+                                }
+                            },
+                            update = { view ->
+                                if (view.player !== player) {
+                                    view.player = player
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        if (isAudio) {
+                            Column(
+                                modifier = Modifier
+                                    .align(Alignment.Center)
+                                    .padding(bottom = 84.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Surface(
+                                    modifier = Modifier.size(116.dp),
+                                    shape = androidx.compose.foundation.shape.CircleShape,
+                                    color = Color(0xFF14532D).copy(alpha = 0.65f)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Default.MusicNote,
+                                            contentDescription = null,
+                                            tint = Color(0xFF4ADE80),
+                                            modifier = Modifier.size(56.dp)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = fileName,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = Color.White,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.padding(horizontal = 24.dp)
+                                )
+                                Text(
+                                    text = "Decrypted zero-disk audio stream",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color.LightGray
+                                )
                             }
-                        },
-                        update = { view ->
-                            if (view.player !== player) {
-                                view.player = player
-                            }
-                        },
-                        modifier = Modifier.fillMaxSize()
-                    )
+                        }
+                    }
                 }
             }
         }

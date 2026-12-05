@@ -6,13 +6,13 @@
 //! atomically renames on completion.
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
 use aether_crypto::{
-    decrypt_chunk_v1, decrypt_chunk_v2, decrypt_chunk_v3, unwrap_file_dek, ChunkContext,
-    UnlockedVolumeKey,
+    decrypt_chunk_v1, decrypt_chunk_v2, decrypt_chunk_v3, derive_offline_pin_key,
+    open_offline_pin_chunk, unwrap_file_dek, ChunkContext, UnlockedVolumeKey,
 };
 use aether_domain::{CryptoVersion, FileUuid, JobType, ShardStatus, Volume, VolumeId};
 use aether_erasure::reconstruct;
@@ -28,6 +28,16 @@ use crate::{metrics as m, ComputePools, EngineError};
 
 const SLIDING_WINDOW: usize = 4;
 
+/// Canonical encrypted offline-pin chunk path inside `<data>/offline-pins/`.
+pub(crate) fn offline_pin_chunk_path(
+    pins_dir: &Path,
+    file_uuid: FileUuid,
+    version: u32,
+    chunk_index: u32,
+) -> PathBuf {
+    pins_dir.join(format!("{file_uuid}_v{version}_c{chunk_index}.pin"))
+}
+
 /// Per-file decryption parameters shared between full downloads and random-access chunk fetches.
 #[derive(Clone)]
 pub(crate) struct ChunkDecryptParams {
@@ -39,10 +49,22 @@ pub(crate) struct ChunkDecryptParams {
     pub(crate) crypto_version: CryptoVersion,
     pub(crate) vmk: Zeroizing<[u8; 32]>,
     pub(crate) file_dek: Option<Zeroizing<[u8; 32]>>,
+    pub(crate) offline_pins_dir: Option<PathBuf>,
 }
 
-/// Fetch one chunk's minimum required shards via hedged fetch, self-heal corrupted shards,
-/// and reconstruct + decrypt on the Rayon pool.
+async fn try_read_offline_pin(
+    params: &ChunkDecryptParams,
+    chunk_index: u32,
+) -> Option<Zeroizing<Vec<u8>>> {
+    let pins_dir = params.offline_pins_dir.as_ref()?;
+    let path = offline_pin_chunk_path(pins_dir, params.file_uuid, params.version, chunk_index);
+    let blob = tokio::fs::read(&path).await.ok()?;
+    let pin_key = derive_offline_pin_key(&params.vmk, &params.volume_id).ok()?;
+    open_offline_pin_chunk(&pin_key, params.file_uuid, params.version, chunk_index, &blob).ok()
+}
+
+/// Fetch one chunk's minimum required shards via hedged fetch (or verified offline pin cache),
+/// self-heal corrupted shards, and reconstruct + decrypt on the Rayon pool.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn fetch_and_decrypt_chunk<F>(
     store: &AetherStore,
@@ -55,6 +77,9 @@ pub(crate) async fn fetch_and_decrypt_chunk<F>(
 where
     F: Fn(i64) -> Option<Arc<dyn StorageProvider>> + Clone + Send + Sync + 'static,
 {
+    if let Some(pinned) = try_read_offline_pin(params, cw.chunk.chunk_index).await {
+        return Ok(pinned);
+    }
     let data_shards = usize::from(cw.chunk.data_shards);
     let fetched = fetch_minimum_shards(&cw.shards, data_shards, resolve_provider, &cancel).await?;
     record_corrupted_and_reconstruct(store, compute, &cw, fetched, params).await
@@ -153,6 +178,38 @@ where
     F: Fn(i64) -> Option<Arc<dyn StorageProvider>> + Clone + Send + Sync + 'static,
     P: Fn(u64, u64) + Send + Sync,
 {
+    download_file_pipeline_with_pins(
+        store,
+        compute,
+        volume,
+        unlocked_key,
+        file_id,
+        destination,
+        None,
+        resolve_provider,
+        on_progress,
+        cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn download_file_pipeline_with_pins<F, P>(
+    store: &AetherStore,
+    compute: &ComputePools,
+    volume: &Volume,
+    unlocked_key: &UnlockedVolumeKey,
+    file_id: i64,
+    destination: &Path,
+    offline_pins_dir: Option<PathBuf>,
+    resolve_provider: F,
+    on_progress: P,
+    cancel: CancellationToken,
+) -> Result<(), EngineError>
+where
+    F: Fn(i64) -> Option<Arc<dyn StorageProvider>> + Clone + Send + Sync + 'static,
+    P: Fn(u64, u64) + Send + Sync,
+{
     let details = store.get_file_details(file_id).await?;
     let total_chunks = u32::try_from(details.chunks.len())
         .map_err(|_| EngineError::InvalidInput("chunk count overflows u32".into()))?;
@@ -186,6 +243,7 @@ where
         crypto_version,
         vmk: Zeroizing::new(*unlocked_key.expose_master_key()),
         file_dek,
+        offline_pins_dir,
     };
 
     if let Some(parent) = destination.parent() {
@@ -207,9 +265,7 @@ where
         let resolve = resolve_provider.clone();
         let tok = cancel.clone();
         tokio::spawn(async move {
-            let data_shards = usize::from(cw.chunk.data_shards);
-            let fetched = fetch_minimum_shards(&cw.shards, data_shards, resolve, &tok).await?;
-            record_corrupted_and_reconstruct(&store_c, &compute_c, &cw, fetched, &params_c).await
+            fetch_and_decrypt_chunk(&store_c, &compute_c, cw, &params_c, resolve, tok).await
         })
     };
 

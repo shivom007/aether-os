@@ -175,12 +175,14 @@ dependencies = [
 name = "aether-providers"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "aether-domain",
  "async-trait",
  "base64 0.22.1",
  "bytes",
  "chrono",
  "futures",
+ "hkdf",
  "object_store",
  "rand 0.8.8",
  "reqwest",
@@ -192,6 +194,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "urlencoding",
+ "zeroize",
 ]
 
 [[package]]

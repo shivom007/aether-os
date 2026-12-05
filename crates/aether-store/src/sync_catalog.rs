@@ -26,6 +26,9 @@ pub struct PairedDeviceRecord {
     pub last_seen_at: Option<String>,
     /// Whether this device has been revoked by the user.
     pub revoked: bool,
+    /// Audit origin explaining how the device was paired (e.g. `"Paired via vivo I2401"`).
+    #[serde(default)]
+    pub paired_via: Option<String>,
 }
 
 /// Persisted Desktop peer connection stored on Android (or a client peer).
@@ -60,6 +63,17 @@ pub struct CatalogSnapshot {
     pub tombstones: Vec<SyncTombstoneEntry>,
 }
 
+/// Portable encrypted recovery kit attached to a volume snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncRecoveryKitEntry {
+    /// Base64 AES-GCM wrapped VMK.
+    pub wrapped_vmk_b64: String,
+    /// Base64 16-byte recovery salt.
+    pub salt_b64: String,
+    /// Creation timestamp (RFC 3339).
+    pub created_at: String,
+}
+
 /// Sync representation of a [`Volumes`](crate) row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncVolumeEntry {
@@ -85,6 +99,9 @@ pub struct SyncVolumeEntry {
     pub default_parity_shards: i64,
     /// Base64 v3 sealed volume metadata envelope.
     pub encrypted_meta_b64: Option<String>,
+    /// Optional zero-knowledge recovery kit bound to this vault.
+    #[serde(default)]
+    pub recovery_kit: Option<SyncRecoveryKitEntry>,
     /// Creation timestamp (RFC 3339).
     pub created_at: String,
     /// Mutation timestamp (RFC 3339).
@@ -133,6 +150,9 @@ pub struct SyncFileEntry {
     pub media_metadata: Option<String>,
     /// Base64 v3 sealed `{ name, mime_type, media_metadata }` envelope.
     pub encrypted_meta_b64: Option<String>,
+    /// Non-empty conflict label if this row preserves a conflicted edit.
+    #[serde(default)]
+    pub conflict_label: Option<String>,
     /// Creation timestamp.
     pub created_at: String,
     /// Mutation timestamp.
@@ -220,6 +240,9 @@ pub struct CatalogMergeStats {
     pub files_upserted: usize,
     /// Entities deleted from incoming tombstones.
     pub tombstones_applied: usize,
+    /// Divergent edits preserved as sibling conflict copies.
+    #[serde(default)]
+    pub conflicts_created: usize,
 }
 
 fn opt_b64_encode(bytes: Option<&[u8]>) -> Option<String> {
@@ -258,21 +281,35 @@ impl AetherStore {
         device_name: &str,
         token_hash: &str,
     ) -> Result<PairedDeviceRecord, StoreError> {
+        self.register_paired_device_with_via(device_id, device_name, token_hash, None)
+            .await
+    }
+
+    /// Register or re-pair an authenticated peer device while recording its pairing origin (`paired_via`).
+    pub async fn register_paired_device_with_via(
+        &self,
+        device_id: &str,
+        device_name: &str,
+        token_hash: &str,
+        paired_via: Option<&str>,
+    ) -> Result<PairedDeviceRecord, StoreError> {
         let now = now_rfc3339();
         sqlx::query(
-            "INSERT INTO paired_devices (device_id, device_name, token_hash, created_at, last_seen_at, revoked)
-             VALUES (?, ?, ?, ?, ?, 0)
+            "INSERT INTO paired_devices (device_id, device_name, token_hash, created_at, last_seen_at, revoked, paired_via)
+             VALUES (?, ?, ?, ?, ?, 0, ?)
              ON CONFLICT(device_id) DO UPDATE SET
                  device_name = excluded.device_name,
                  token_hash = excluded.token_hash,
                  last_seen_at = excluded.last_seen_at,
-                 revoked = 0",
+                 revoked = 0,
+                 paired_via = COALESCE(excluded.paired_via, paired_devices.paired_via)",
         )
         .bind(device_id)
         .bind(device_name)
         .bind(token_hash)
         .bind(&now)
         .bind(&now)
+        .bind(paired_via)
         .execute(&self.pool)
         .await?;
         Ok(PairedDeviceRecord {
@@ -281,6 +318,7 @@ impl AetherStore {
             created_at: now.clone(),
             last_seen_at: Some(now),
             revoked: false,
+            paired_via: paired_via.map(ToOwned::to_owned),
         })
     }
 
@@ -290,7 +328,7 @@ impl AetherStore {
         token_hash: &str,
     ) -> Result<Option<PairedDeviceRecord>, StoreError> {
         let row = sqlx::query(
-            "SELECT device_id, device_name, created_at, last_seen_at, revoked
+            "SELECT device_id, device_name, created_at, last_seen_at, revoked, paired_via
              FROM paired_devices
              WHERE token_hash = ? AND revoked = 0",
         )
@@ -306,6 +344,7 @@ impl AetherStore {
                     created_at: r.try_get("created_at")?,
                     last_seen_at: r.try_get("last_seen_at")?,
                     revoked: revoked_int != 0,
+                    paired_via: r.try_get("paired_via").ok().flatten(),
                 }))
             }
             None => Ok(None),
@@ -326,7 +365,7 @@ impl AetherStore {
     /// List all paired devices (newest first).
     pub async fn list_paired_devices(&self) -> Result<Vec<PairedDeviceRecord>, StoreError> {
         let rows = sqlx::query(
-            "SELECT device_id, device_name, created_at, last_seen_at, revoked
+            "SELECT device_id, device_name, created_at, last_seen_at, revoked, paired_via
              FROM paired_devices
              ORDER BY created_at DESC",
         )
@@ -341,6 +380,7 @@ impl AetherStore {
                 created_at: r.try_get("created_at")?,
                 last_seen_at: r.try_get("last_seen_at")?,
                 revoked: revoked_int != 0,
+                paired_via: r.try_get("paired_via").ok().flatten(),
             });
         }
         Ok(out)
@@ -528,25 +568,47 @@ impl AetherStore {
     pub async fn export_catalog_snapshot(&self) -> Result<CatalogSnapshot, StoreError> {
         let provider_keys = self.ensure_provider_sync_keys().await?;
 
+        let kit_rows = sqlx::query("SELECT volume_id, wrapped_vmk, salt, created_at FROM recovery_kits")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut recovery_kits_map: HashMap<String, SyncRecoveryKitEntry> =
+            HashMap::with_capacity(kit_rows.len());
+        for kr in kit_rows {
+            let vol_id: String = kr.try_get("volume_id")?;
+            let wrapped: Vec<u8> = kr.try_get("wrapped_vmk")?;
+            let salt: Vec<u8> = kr.try_get("salt")?;
+            let created_at: String = kr.try_get("created_at")?;
+            recovery_kits_map.insert(
+                vol_id,
+                SyncRecoveryKitEntry {
+                    wrapped_vmk_b64: B64.encode(wrapped),
+                    salt_b64: B64.encode(salt),
+                    created_at,
+                },
+            );
+        }
+
         let volume_rows = sqlx::query("SELECT * FROM volumes ORDER BY created_at ASC")
             .fetch_all(&self.pool)
             .await?;
         let mut volumes = Vec::with_capacity(volume_rows.len());
         for r in volume_rows {
+            let id: String = r.try_get("id")?;
             let target_id: Option<i64> = r.try_get("target_provider_id")?;
             let meta: Option<Vec<u8>> = r.try_get("encrypted_meta")?;
             volumes.push(SyncVolumeEntry {
-                id: r.try_get("id")?,
+                id: id.clone(),
                 name: r.try_get("name")?,
                 description: r.try_get("description")?,
                 master_key_fingerprint: r.try_get("master_key_fingerprint")?,
                 kdf_salt: r.try_get("kdf_salt")?,
                 crypto_version: r.try_get("crypto_version")?,
                 volume_type: r.try_get("volume_type")?,
-                target_provider_sync_key: target_id.and_then(|id| provider_keys.get(&id).cloned()),
+                target_provider_sync_key: target_id.and_then(|pid| provider_keys.get(&pid).cloned()),
                 default_data_shards: r.try_get("default_data_shards")?,
                 default_parity_shards: r.try_get("default_parity_shards")?,
                 encrypted_meta_b64: opt_b64_encode(meta.as_deref()),
+                recovery_kit: recovery_kits_map.remove(&id),
                 created_at: r.try_get("created_at")?,
                 updated_at: r.try_get("updated_at")?,
             });
@@ -664,6 +726,7 @@ impl AetherStore {
                 fingerprint: r.try_get("fingerprint")?,
                 media_metadata: r.try_get("media_metadata")?,
                 encrypted_meta_b64: opt_b64_encode(meta.as_deref()),
+                conflict_label: r.try_get("conflict_label").ok().flatten(),
                 created_at: r.try_get("created_at")?,
                 updated_at: r.try_get("updated_at")?,
                 versions: versions_by_file.remove(&file_id).unwrap_or_default(),
@@ -842,13 +905,18 @@ impl AetherStore {
                     {
                         sqlx::query(
                             "UPDATE volumes
-                             SET name = ?, description = ?, target_provider_id = COALESCE(?, target_provider_id),
+                             SET name = ?, description = ?, volume_type = ?,
+                                 target_provider_id = COALESCE(?, target_provider_id),
+                                 default_data_shards = ?, default_parity_shards = ?,
                                  encrypted_meta = ?, updated_at = ?
                              WHERE id = ?",
                         )
                         .bind(&v.name)
                         .bind(&v.description)
+                        .bind(&v.volume_type)
                         .bind(target_provider_id)
+                        .bind(v.default_data_shards)
+                        .bind(v.default_parity_shards)
                         .bind(&meta_bytes)
                         .bind(&v.updated_at)
                         .bind(&v.id)
@@ -882,6 +950,40 @@ impl AetherStore {
                     .execute(&mut *tx)
                     .await?;
                     stats.volumes_upserted += 1;
+                }
+            }
+
+            if let Some(ref kit) = v.recovery_kit {
+                let wrapped = B64.decode(&kit.wrapped_vmk_b64).map_err(|e| {
+                    StoreError::CorruptData(format!("invalid recovery wrapped_vmk b64: {e}"))
+                })?;
+                let salt = B64.decode(&kit.salt_b64).map_err(|e| {
+                    StoreError::CorruptData(format!("invalid recovery salt b64: {e}"))
+                })?;
+                let existing_kit: Option<String> =
+                    sqlx::query_scalar("SELECT created_at FROM recovery_kits WHERE volume_id = ?")
+                        .bind(&v.id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                if existing_kit
+                    .as_deref()
+                    .map(|cur| dt_is_newer(&kit.created_at, cur))
+                    .unwrap_or(true)
+                {
+                    sqlx::query(
+                        "INSERT INTO recovery_kits (volume_id, wrapped_vmk, salt, created_at)
+                         VALUES (?, ?, ?, ?)
+                         ON CONFLICT(volume_id) DO UPDATE SET
+                             wrapped_vmk = excluded.wrapped_vmk,
+                             salt = excluded.salt,
+                             created_at = excluded.created_at",
+                    )
+                    .bind(&v.id)
+                    .bind(wrapped)
+                    .bind(salt)
+                    .bind(&kit.created_at)
+                    .execute(&mut *tx)
+                    .await?;
                 }
             }
         }
@@ -996,22 +1098,34 @@ impl AetherStore {
                 .and_then(|u| folder_uuid_to_id.get(u).copied());
             let meta_bytes = opt_b64_decode(file.encrypted_meta_b64.as_deref())?;
 
-            let existing_file =
-                sqlx::query("SELECT id, updated_at FROM files WHERE uuid = ?")
-                    .bind(&file.uuid)
-                    .fetch_optional(&mut *tx)
-                    .await?;
+            let existing_file = sqlx::query(
+                "SELECT id, updated_at, fingerprint FROM files WHERE uuid = ?",
+            )
+            .bind(&file.uuid)
+            .fetch_optional(&mut *tx)
+            .await?;
 
             let file_id = match existing_file {
                 Some(r) => {
                     let fid: i64 = r.try_get("id")?;
                     let cur_updated: String = r.try_get("updated_at")?;
+                    let cur_fp: Option<String> = r.try_get("fingerprint").ok().flatten();
                     if dt_is_newer(&file.updated_at, &cur_updated) {
+                        if let (Some(cfp), Some(ifp)) = (&cur_fp, &file.fingerprint) {
+                            if !cfp.is_empty()
+                                && !ifp.is_empty()
+                                && cfp != ifp
+                                && preserve_conflict_copy_tx(&mut tx, fid, &cur_updated).await?
+                            {
+                                stats.conflicts_created += 1;
+                            }
+                        }
                         sqlx::query(
                             "UPDATE files
                              SET folder_id = ?, name = ?, size_bytes = ?, mime_type = ?,
                                  thumbnail_ref = ?, fingerprint = ?, media_metadata = ?,
-                                 encrypted_meta = ?, updated_at = ?
+                                 encrypted_meta = ?, conflict_label = COALESCE(?, conflict_label),
+                                 updated_at = ?
                              WHERE id = ?",
                         )
                         .bind(folder_id)
@@ -1022,6 +1136,7 @@ impl AetherStore {
                         .bind(&file.fingerprint)
                         .bind(&file.media_metadata)
                         .bind(&meta_bytes)
+                        .bind(&file.conflict_label)
                         .bind(&file.updated_at)
                         .bind(fid)
                         .execute(&mut *tx)
@@ -1035,8 +1150,8 @@ impl AetherStore {
                         "INSERT INTO files (
                             uuid, volume_id, folder_id, name, size_bytes, mime_type,
                             thumbnail_ref, fingerprint, media_metadata, encrypted_meta,
-                            created_at, updated_at
-                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            conflict_label, created_at, updated_at
+                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     )
                     .bind(&file.uuid)
                     .bind(&file.volume_id)
@@ -1048,6 +1163,7 @@ impl AetherStore {
                     .bind(&file.fingerprint)
                     .bind(&file.media_metadata)
                     .bind(&meta_bytes)
+                    .bind(&file.conflict_label)
                     .bind(&file.created_at)
                     .bind(&file.updated_at)
                     .execute(&mut *tx)
@@ -1170,6 +1286,135 @@ impl AetherStore {
         tx.commit().await?;
         Ok(stats)
     }
+}
+
+async fn preserve_conflict_copy_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    orig_file_id: i64,
+    prev_updated_at: &str,
+) -> Result<bool, StoreError> {
+    let row = sqlx::query("SELECT * FROM files WHERE id = ?")
+        .bind(orig_file_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    let Some(r) = row else {
+        return Ok(false);
+    };
+    let stamped: String = prev_updated_at
+        .chars()
+        .take(16)
+        .collect::<String>()
+        .replace('T', " ");
+    let conflict_label = format!("conflict copy {stamped}");
+    let conflict_uuid = Uuid::new_v4().to_string();
+    let volume_id: String = r.try_get("volume_id")?;
+    let folder_id: Option<i64> = r.try_get("folder_id")?;
+    let name: String = r.try_get("name")?;
+    let size_bytes: i64 = r.try_get("size_bytes")?;
+    let mime_type: String = r.try_get("mime_type")?;
+    let thumbnail_ref: Option<String> = r.try_get("thumbnail_ref")?;
+    let fingerprint: Option<String> = r.try_get("fingerprint")?;
+    let media_metadata: Option<String> = r.try_get("media_metadata")?;
+    let encrypted_meta: Option<Vec<u8>> = r.try_get("encrypted_meta")?;
+    let created_at: String = r.try_get("created_at")?;
+
+    let copy_res = sqlx::query(
+        "INSERT INTO files (
+            uuid, volume_id, folder_id, name, size_bytes, mime_type,
+            thumbnail_ref, fingerprint, media_metadata, encrypted_meta,
+            conflict_label, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&conflict_uuid)
+    .bind(&volume_id)
+    .bind(folder_id)
+    .bind(&name)
+    .bind(size_bytes)
+    .bind(&mime_type)
+    .bind(&thumbnail_ref)
+    .bind(&fingerprint)
+    .bind(&media_metadata)
+    .bind(&encrypted_meta)
+    .bind(&conflict_label)
+    .bind(&created_at)
+    .bind(prev_updated_at)
+    .execute(&mut **tx)
+    .await?;
+    let copy_file_id = copy_res.last_insert_rowid();
+
+    let latest_ver = sqlx::query(
+        "SELECT * FROM file_versions WHERE file_id = ? ORDER BY version DESC LIMIT 1",
+    )
+    .bind(orig_file_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(vr) = latest_ver {
+        let orig_ver_id: i64 = vr.try_get("id")?;
+        let ver_num: i64 = vr.try_get("version")?;
+        let v_size: i64 = vr.try_get("size_bytes")?;
+        let cv: i64 = vr.try_get("crypto_version")?;
+        let wrapped_dek: Option<Vec<u8>> = vr.try_get("wrapped_dek")?;
+        let v_created: String = vr.try_get("created_at")?;
+
+        let copy_ver_id = sqlx::query(
+            "INSERT INTO file_versions (file_id, version, size_bytes, crypto_version, wrapped_dek, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(copy_file_id)
+        .bind(ver_num)
+        .bind(v_size)
+        .bind(cv)
+        .bind(&wrapped_dek)
+        .bind(&v_created)
+        .execute(&mut **tx)
+        .await?
+        .last_insert_rowid();
+
+        let chunks = sqlx::query("SELECT * FROM chunks WHERE file_version_id = ? ORDER BY chunk_index ASC")
+            .bind(orig_ver_id)
+            .fetch_all(&mut **tx)
+            .await?;
+        for cr in chunks {
+            let orig_cid: i64 = cr.try_get("id")?;
+            let copy_cid = sqlx::query(
+                "INSERT INTO chunks (file_version_id, chunk_index, chunk_size, plain_size, cipher_size, data_shards, parity_shards, rs_codec)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(copy_ver_id)
+            .bind(cr.try_get::<i64, _>("chunk_index")?)
+            .bind(cr.try_get::<i64, _>("chunk_size")?)
+            .bind(cr.try_get::<i64, _>("plain_size")?)
+            .bind(cr.try_get::<i64, _>("cipher_size")?)
+            .bind(cr.try_get::<i64, _>("data_shards")?)
+            .bind(cr.try_get::<i64, _>("parity_shards")?)
+            .bind(cr.try_get::<String, _>("rs_codec")?)
+            .execute(&mut **tx)
+            .await?
+            .last_insert_rowid();
+
+            let shards = sqlx::query("SELECT * FROM shards WHERE chunk_id = ? ORDER BY shard_index ASC")
+                .bind(orig_cid)
+                .fetch_all(&mut **tx)
+                .await?;
+            for sr in shards {
+                sqlx::query(
+                    "INSERT INTO shards (chunk_id, shard_index, provider_id, provider_file_id, blake3_hash, status, created_at, updated_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(copy_cid)
+                .bind(sr.try_get::<i64, _>("shard_index")?)
+                .bind(sr.try_get::<i64, _>("provider_id")?)
+                .bind(sr.try_get::<String, _>("provider_file_id")?)
+                .bind(sr.try_get::<Option<Vec<u8>>, _>("blake3_hash")?)
+                .bind(sr.try_get::<String, _>("status")?)
+                .bind(sr.try_get::<String, _>("created_at")?)
+                .bind(sr.try_get::<String, _>("updated_at")?)
+                .execute(&mut **tx)
+                .await?;
+            }
+        }
+    }
+    Ok(true)
 }
 
 async fn delete_folder_subtree_tx(

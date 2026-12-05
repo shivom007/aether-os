@@ -17,32 +17,40 @@ pub mod upload;
 pub mod worker;
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use aether_crypto::{
-    derive_master_key, master_key_fingerprint, open_metadata, seal_metadata, unwrap_file_dek,
-    KdfParams, UnlockedVolumeKey,
+    derive_master_key, derive_offline_pin_key, generate_recovery_kit, master_key_fingerprint,
+    open_metadata, seal_metadata, seal_offline_pin_chunk, unwrap_file_dek, unwrap_recovery_kit,
+    GeneratedRecoveryKit, KdfParams, UnlockedVolumeKey,
 };
 use aether_domain::{
-    CryptoVersion, File, Folder, Job, JobType, MediaMetadata, ProviderKind, UserProvider, Volume,
-    VolumeId, VolumeKind,
+    CryptoVersion, File, Folder, Job, JobType, MediaMetadata, ProviderKind, RsCodec, ShardStatus,
+    UserProvider, Volume, VolumeHealthSummary, VolumeId, VolumeKind,
 };
+use aether_erasure::{encode, reconstruct, shard_digest};
 use aether_media::{
     open_thumbnail, AetherSeekableStream, CacheStats, ChunkFetcher, ChunkLayout,
     EncryptedChunkCache, MediaError, DEFAULT_CACHE_MAX_BYTES,
 };
 use aether_providers::{
-    build_provider, ManagedProvider, ProviderConfig, StorageProvider,
+    build_provider, bytes_to_stream, ManagedProvider, ProviderConfig, StorageProvider,
+    DEFAULT_STREAM_FRAME_BYTES,
 };
 use aether_store::{
     AetherStore, ChunkWithShards, CreateVolumeInput, DirectoryListing, FileDetails, JobCounts,
     JobPayload, LocalSecretStore, StoreError,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use download::{fetch_and_decrypt_chunk, ChunkDecryptParams};
+use bytes::Bytes;
+use download::{
+    download_file_pipeline_with_pins, fetch_and_decrypt_chunk, offline_pin_chunk_path,
+    ChunkDecryptParams,
+};
+use futures::future::try_join_all;
 use rand::{rngs::OsRng, RngCore};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::{broadcast, watch};
@@ -50,6 +58,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+pub use aether_crypto::GeneratedRecoveryKit as VaultRecoveryKit;
 pub use compute::ComputePools;
 pub use contract::{
     EngineCommand, EngineEvent, JobEventView, ProviderHealthView, ToastLevel, TransferKind,
@@ -165,6 +174,7 @@ pub struct AetherEngine {
     events_tx: broadcast::Sender<EngineEvent>,
     worker_paused: Arc<AtomicBool>,
     media_cache: Arc<EncryptedChunkCache>,
+    offline_pins_dir: Option<PathBuf>,
 }
 
 impl AetherEngine {
@@ -175,23 +185,25 @@ impl AetherEngine {
         secrets: Arc<dyn LocalSecretStore>,
     ) -> Result<Self, EngineError> {
         let store = AetherStore::open(db_path, secrets).await?;
-        let cache_dir = db_path
+        let db_dir = db_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-            .join("media-cache");
-        Self::from_store(store, Some(&cache_dir)).await
+            .unwrap_or_else(|| Path::new("."));
+        let cache_dir = db_dir.join("media-cache");
+        let pins_dir = db_dir.join("offline-pins");
+        Self::from_store(store, Some(&cache_dir), Some(pins_dir)).await
     }
 
     /// Open an in-memory engine instance (for tests and ephemeral CLI runs).
     pub async fn open_in_memory(secrets: Arc<dyn LocalSecretStore>) -> Result<Self, EngineError> {
         let store = AetherStore::open_in_memory(secrets).await?;
-        Self::from_store(store, None).await
+        Self::from_store(store, None, None).await
     }
 
     async fn from_store(
         store: AetherStore,
         media_cache_dir: Option<&Path>,
+        offline_pins_dir: Option<PathBuf>,
     ) -> Result<Self, EngineError> {
         let _ = metrics::init_prometheus_recorder();
         let _ = store.recover_stale_running_jobs().await?;
@@ -213,6 +225,7 @@ impl AetherEngine {
             events_tx,
             worker_paused: Arc::new(AtomicBool::new(false)),
             media_cache,
+            offline_pins_dir,
         };
         engine.reload_providers().await?;
         Ok(engine)
@@ -764,13 +777,14 @@ impl AetherEngine {
         let name = details.file.name.clone();
         let engine_clone = self.clone();
 
-        download_file_pipeline(
+        download_file_pipeline_with_pins(
             &self.store,
             &self.compute,
             &vol,
             &unlocked,
             file_id,
             destination,
+            self.offline_pins_dir.clone(),
             move |pid| engine_clone.resolve_provider(pid),
             |done, total| {
                 transfers_tx.send_modify(|map| {
@@ -1071,6 +1085,7 @@ impl AetherEngine {
             crypto_version,
             vmk: Zeroizing::new(*unlocked.expose_master_key()),
             file_dek,
+            offline_pins_dir: self.offline_pins_dir.clone(),
         };
 
         let fetcher = Arc::new(EngineChunkFetcher {
@@ -1093,6 +1108,418 @@ impl AetherEngine {
     pub fn media_cache_stats(&self) -> CacheStats {
         self.media_cache.stats()
     }
+
+    /// Export the in-memory raw 32-byte VMK for an unlocked vault (used to seal into Android Biometric Keystore).
+    pub fn export_unlocked_volume_key(
+        &self,
+        volume_id: &VolumeId,
+    ) -> Result<Zeroizing<[u8; 32]>, EngineError> {
+        let key = self.get_unlocked_key(volume_id)?;
+        Ok(Zeroizing::new(*key.expose_master_key()))
+    }
+
+    /// Unlock `volume_id` directly using a 32-byte VMK previously retrieved from a platform biometric keystore.
+    pub async fn unlock_volume_with_raw_key(
+        &self,
+        volume_id: &VolumeId,
+        raw_key: &[u8],
+    ) -> Result<(), EngineError> {
+        let key_bytes: [u8; 32] = raw_key
+            .try_into()
+            .map_err(|_| EngineError::InvalidInput("raw VMK must be exactly 32 bytes".into()))?;
+        let vol = self.store.get_volume(volume_id).await?;
+        let fp = master_key_fingerprint(&key_bytes);
+        if fp != vol.master_key_fingerprint {
+            return Err(EngineError::InvalidPassphrase(volume_id.clone()));
+        }
+        if let Ok(mut guard) = self.unlocked_volumes.write() {
+            guard.insert(
+                volume_id.clone(),
+                UnlockedVolumeKey::new(volume_id.clone(), key_bytes, fp),
+            );
+        }
+        let _ = self.events_tx.send(EngineEvent::VolumeStateChanged {
+            volume_id: volume_id.clone(),
+            unlocked: true,
+        });
+        Ok(())
+    }
+
+    /// Generate (or rotate) a zero-knowledge printable recovery kit wrapping an unlocked vault's VMK.
+    pub async fn generate_volume_recovery_kit(
+        &self,
+        volume_id: &VolumeId,
+    ) -> Result<GeneratedRecoveryKit, EngineError> {
+        let unlocked = self.get_unlocked_key(volume_id)?;
+        let kit = generate_recovery_kit(unlocked.expose_master_key(), volume_id)?;
+        self.store
+            .upsert_recovery_kit(volume_id, &kit.wrapped_vmk, &kit.salt)
+            .await?;
+        Ok(kit)
+    }
+
+    /// Check whether a wrapped recovery kit exists in the catalog for `volume_id`.
+    pub async fn has_recovery_kit(&self, volume_id: &VolumeId) -> Result<bool, EngineError> {
+        Ok(self.store.get_recovery_kit(volume_id).await?.is_some())
+    }
+
+    /// Recover and unlock `volume_id` using a recovery key (`AETH-XXXX-...`).
+    pub async fn recover_volume_with_kit(
+        &self,
+        volume_id: &VolumeId,
+        recovery_key: &str,
+        remember_in_keychain: bool,
+    ) -> Result<(), EngineError> {
+        let vol = self.store.get_volume(volume_id).await?;
+        let (wrapped_vmk, salt, _created_at) = self
+            .store
+            .get_recovery_kit(volume_id)
+            .await?
+            .ok_or_else(|| {
+                EngineError::InvalidInput("no recovery kit stored for this vault".into())
+            })?;
+        let vmk = unwrap_recovery_kit(recovery_key, volume_id, &salt, &wrapped_vmk)?;
+        let fp = master_key_fingerprint(&vmk);
+        if fp != vol.master_key_fingerprint {
+            return Err(EngineError::InvalidPassphrase(volume_id.clone()));
+        }
+        if remember_in_keychain {
+            self.store
+                .secrets()
+                .store_volume_key(volume_id.as_str(), &vmk)?;
+        }
+        if let Ok(mut guard) = self.unlocked_volumes.write() {
+            guard.insert(
+                volume_id.clone(),
+                UnlockedVolumeKey::new(volume_id.clone(), *vmk, fp),
+            );
+        }
+        let _ = self.events_tx.send(EngineEvent::VolumeStateChanged {
+            volume_id: volume_id.clone(),
+            unlocked: true,
+        });
+        Ok(())
+    }
+
+    /// Return aggregated chunk/shard redundancy health metrics for `volume_id`.
+    pub async fn get_volume_health(
+        &self,
+        volume_id: &VolumeId,
+    ) -> Result<VolumeHealthSummary, EngineError> {
+        Ok(self.store.get_volume_health(volume_id).await?)
+    }
+
+    /// Return the local directory storing VMK-encrypted offline pin chunks, if disk-backed.
+    pub fn offline_pins_dir(&self) -> Option<&Path> {
+        self.offline_pins_dir.as_deref()
+    }
+
+    /// Pin an entire file for persistent offline access, storing chunks sealed under `derive_offline_pin_key(VMK)`.
+    pub async fn pin_file_offline(
+        &self,
+        file_id: i64,
+        cancel: CancellationToken,
+    ) -> Result<(), EngineError> {
+        let pins_dir = self.offline_pins_dir.clone().ok_or_else(|| {
+            EngineError::InvalidInput("offline pinning requires an on-disk database".into())
+        })?;
+        tokio::fs::create_dir_all(&pins_dir).await?;
+
+        let details = self.store.get_file_details(file_id).await?;
+        let vol = self.store.get_volume(&details.file.volume_id).await?;
+        let unlocked = self.get_unlocked_key(&vol.id)?;
+        let pin_key = derive_offline_pin_key(unlocked.expose_master_key(), &vol.id)?;
+
+        let total_chunks = u32::try_from(details.chunks.len())
+            .map_err(|_| EngineError::InvalidInput("chunk count overflows u32".into()))?;
+        let kdf_salt = B64
+            .decode(&vol.kdf_salt)
+            .map_err(|e| EngineError::InvalidInput(format!("invalid kdf_salt: {e}")))?;
+        let crypto_version = details.version.crypto_version;
+        let file_dek = match crypto_version {
+            CryptoVersion::V3 => {
+                let wrapped = details.version.wrapped_dek.as_deref().ok_or_else(|| {
+                    EngineError::InvalidInput("v3 file version missing wrapped_dek".into())
+                })?;
+                Some(unwrap_file_dek(
+                    unlocked.expose_master_key(),
+                    &vol.id,
+                    details.file.uuid,
+                    details.version.version,
+                    wrapped,
+                )?)
+            }
+            CryptoVersion::V1 | CryptoVersion::V2 => None,
+        };
+        let params = ChunkDecryptParams {
+            volume_id: vol.id.clone(),
+            kdf_salt,
+            file_uuid: details.file.uuid,
+            version: details.version.version,
+            total_chunks,
+            crypto_version,
+            vmk: Zeroizing::new(*unlocked.expose_master_key()),
+            file_dek,
+            offline_pins_dir: Some(pins_dir.clone()),
+        };
+
+        for cw in details.chunks {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+            let chunk_idx = cw.chunk.chunk_index;
+            let dest = offline_pin_chunk_path(
+                &pins_dir,
+                details.file.uuid,
+                details.version.version,
+                chunk_idx,
+            );
+            if tokio::fs::try_exists(&dest).await.unwrap_or(false) {
+                continue;
+            }
+            let engine_c = self.clone();
+            let plain = fetch_and_decrypt_chunk(
+                &self.store,
+                &self.compute,
+                cw,
+                &params,
+                move |pid| engine_c.resolve_provider(pid),
+                cancel.clone(),
+            )
+            .await?;
+            let sealed = seal_offline_pin_chunk(
+                &pin_key,
+                details.file.uuid,
+                details.version.version,
+                chunk_idx,
+                &plain,
+            )?;
+            drop(plain);
+            let tmp = dest.with_extension("pin.tmp");
+            tokio::fs::write(&tmp, &sealed).await?;
+            tokio::fs::rename(&tmp, &dest).await?;
+        }
+        self.store.set_file_pinned(file_id, true).await?;
+        Ok(())
+    }
+
+    /// Unpin a file, removing its local encrypted pin chunks and database marker.
+    pub async fn unpin_file_offline(&self, file_id: i64) -> Result<(), EngineError> {
+        if let Some(pins_dir) = &self.offline_pins_dir {
+            if let Ok(details) = self.store.get_file_details(file_id).await {
+                for cw in &details.chunks {
+                    let p = offline_pin_chunk_path(
+                        pins_dir,
+                        details.file.uuid,
+                        details.version.version,
+                        cw.chunk.chunk_index,
+                    );
+                    let _ = tokio::fs::remove_file(&p).await;
+                }
+            }
+        }
+        self.store.set_file_pinned(file_id, false).await?;
+        Ok(())
+    }
+
+    /// Return all file IDs pinned for offline access.
+    pub async fn list_pinned_file_ids(&self) -> Result<Vec<i64>, EngineError> {
+        Ok(self.store.list_pinned_file_ids().await?)
+    }
+
+    /// Re-encode and migrate all chunks of `volume_id` between `Enterprise (1+0)` and
+    /// `Standard (K+M)` or across storage providers without re-encrypting plaintext keys,
+    /// enqueuing `DeleteShard` outbox jobs for old shards atomically.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn migrate_volume_storage(
+        &self,
+        volume_id: &VolumeId,
+        new_kind: VolumeKind,
+        target_provider_id: Option<i64>,
+        new_data_shards: u16,
+        new_parity_shards: u16,
+        cancel: CancellationToken,
+    ) -> Result<usize, EngineError> {
+        let _unlocked = self.get_unlocked_key(volume_id)?;
+        let (k, m_shards, candidate_providers): (u16, u16, Vec<i64>) = match new_kind {
+            VolumeKind::Enterprise => {
+                let target = target_provider_id.ok_or_else(|| {
+                    EngineError::InvalidInput("enterprise volume requires target_provider_id".into())
+                })?;
+                if self.resolve_provider(target).is_none() {
+                    return Err(EngineError::InvalidInput(format!(
+                        "target provider {target} is not loaded"
+                    )));
+                }
+                (1, 0, vec![target])
+            }
+            VolumeKind::Standard => {
+                if new_data_shards == 0 {
+                    return Err(EngineError::InvalidInput(
+                        "data_shards must be at least 1".into(),
+                    ));
+                }
+                let loaded: Vec<i64> = self
+                    .store
+                    .list_providers()
+                    .await?
+                    .into_iter()
+                    .map(|p| p.id)
+                    .filter(|pid| self.resolve_provider(*pid).is_some())
+                    .collect();
+                if loaded.is_empty() {
+                    return Err(EngineError::InvalidInput(
+                        "no loaded providers available for standard vault migration".into(),
+                    ));
+                }
+                (new_data_shards, new_parity_shards, loaded)
+            }
+        };
+
+        let files = self.store.list_volume_files(volume_id).await?;
+        let mut migrated_chunks = 0usize;
+
+        for file in files {
+            let details = self.store.get_file_details(file.id).await?;
+            for cw in details.chunks {
+                if cancel.is_cancelled() {
+                    return Err(EngineError::Cancelled);
+                }
+                let already_placed = cw.chunk.data_shards == k
+                    && cw.chunk.parity_shards == m_shards
+                    && cw.chunk.rs_codec == RsCodec::LeopardSimd
+                    && match new_kind {
+                        VolumeKind::Enterprise => {
+                            let target = target_provider_id.unwrap_or(-1);
+                            cw.shards.len() == 1
+                                && cw.shards[0].provider_id == target
+                                && cw.shards[0].status == ShardStatus::Healthy
+                        }
+                        VolumeKind::Standard => {
+                            cw.shards.len() == usize::from(k) + usize::from(m_shards)
+                                && cw.shards.iter().all(|s| {
+                                    s.status == ShardStatus::Healthy
+                                        && candidate_providers.contains(&s.provider_id)
+                                })
+                        }
+                    };
+                if already_placed {
+                    continue;
+                }
+
+                let old_k = usize::from(cw.chunk.data_shards);
+                let old_m = usize::from(cw.chunk.parity_shards);
+                let old_codec = cw.chunk.rs_codec;
+                let cipher_size = usize::try_from(cw.chunk.cipher_size)
+                    .map_err(|_| EngineError::InvalidInput("cipher_size overflow".into()))?;
+                let engine_c = self.clone();
+                let fetched = fetch_minimum_shards(
+                    &cw.shards,
+                    old_k,
+                    move |pid| engine_c.resolve_provider(pid),
+                    &cancel,
+                )
+                .await?;
+
+                type ReencodedShard = (Vec<u8>, [u8; 32]);
+                let target_k = usize::from(k);
+                let target_m = usize::from(m_shards);
+                let encoded = self
+                    .compute
+                    .spawn(move || -> Result<Vec<ReencodedShard>, EngineError> {
+                        let cipher = reconstruct(
+                            old_codec,
+                            &fetched.shards,
+                            old_k,
+                            old_m,
+                            cipher_size,
+                        )?;
+                        let reencoded = encode(RsCodec::LeopardSimd, &cipher, target_k, target_m)?;
+                        Ok(reencoded
+                            .shards
+                            .into_iter()
+                            .map(|s| {
+                                let d = shard_digest(&s);
+                                (s, d)
+                            })
+                            .collect())
+                    })
+                    .await??;
+
+                let upload_tag = Uuid::new_v4().simple().to_string();
+                let chunk_idx = cw.chunk.chunk_index;
+                let fv_id = details.version.id;
+                let n_prov = candidate_providers.len();
+                let mut upload_futs = Vec::with_capacity(encoded.len());
+                for (shard_pos, (bytes_vec, digest)) in encoded.into_iter().enumerate() {
+                    let shard_idx = u16::try_from(shard_pos)
+                        .map_err(|_| EngineError::InvalidInput("shard count overflow".into()))?;
+                    let prov_idx = (shard_pos + usize::try_from(chunk_idx).unwrap_or(0)) % n_prov;
+                    let pid = candidate_providers[prov_idx];
+                    let prov = self.resolve_provider(pid).ok_or_else(|| {
+                        EngineError::InvalidInput(format!("provider {pid} missing during migrate"))
+                    })?;
+                    let cancel_child = cancel.child_token();
+                    let tag_c = upload_tag.clone();
+                    upload_futs.push(async move {
+                        let len = bytes_vec.len() as u64;
+                        let stream = bytes_to_stream(
+                            Bytes::from(bytes_vec),
+                            DEFAULT_STREAM_FRAME_BYTES,
+                        );
+                        let shard_name = format!("mig_{fv_id}_{chunk_idx}_{shard_idx}_{tag_c}");
+                        let receipt = prov
+                            .upload_shard(&shard_name, len, stream, cancel_child)
+                            .await?;
+                        Ok::<(u16, i64, String, [u8; 32]), EngineError>((
+                            shard_idx,
+                            pid,
+                            receipt.provider_file_id,
+                            digest,
+                        ))
+                    });
+                }
+
+                let uploaded = try_join_all(upload_futs).await?;
+                self.store
+                    .replace_chunk_profile_and_shards(
+                        cw.chunk.id,
+                        k,
+                        m_shards,
+                        RsCodec::LeopardSimd,
+                        &uploaded,
+                    )
+                    .await?;
+                migrated_chunks += 1;
+            }
+        }
+
+        self.store
+            .update_volume_storage_profile(volume_id, new_kind, target_provider_id, k, m_shards)
+            .await?;
+        Ok(migrated_chunks)
+    }
+}
+
+fn apply_conflict_label(name: &str, label: Option<&str>) -> String {
+    let Some(lbl) = label.map(str::trim).filter(|s| !s.is_empty()) else {
+        return name.to_owned();
+    };
+    let suffix = format!(" ({lbl})");
+    if let Some(dot) = name.rfind('.') {
+        if dot > 0 && dot + 1 < name.len() {
+            let (stem, ext) = name.split_at(dot);
+            if stem.ends_with(&suffix) {
+                return name.to_owned();
+            }
+            return format!("{stem}{suffix}{ext}");
+        }
+    }
+    if name.ends_with(&suffix) {
+        name.to_owned()
+    } else {
+        format!("{name}{suffix}")
+    }
 }
 
 fn decrypt_file_metadata(
@@ -1101,28 +1528,26 @@ fn decrypt_file_metadata(
     volume_id: &VolumeId,
     file: &mut File,
 ) {
-    let Some(blob) = &file.encrypted_meta else {
-        return;
-    };
-    let Ok(plain) = open_metadata(key.expose_master_key(), salt, volume_id, blob) else {
-        return;
-    };
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&plain) else {
-        return;
-    };
-    if let Some(n) = val.get("name").and_then(|v| v.as_str()) {
-        file.name = n.to_owned();
-    }
-    if let Some(m) = val.get("mime_type").and_then(|v| v.as_str()) {
-        file.mime_type = m.to_owned();
-    }
-    if file.media_metadata.is_none() {
-        if let Some(mm_val) = val.get("media_metadata") {
-            if let Ok(mm) = serde_json::from_value::<MediaMetadata>(mm_val.clone()) {
-                file.media_metadata = Some(mm);
+    if let Some(blob) = &file.encrypted_meta {
+        if let Ok(plain) = open_metadata(key.expose_master_key(), salt, volume_id, blob) {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&plain) {
+                if let Some(n) = val.get("name").and_then(|v| v.as_str()) {
+                    file.name = n.to_owned();
+                }
+                if let Some(m) = val.get("mime_type").and_then(|v| v.as_str()) {
+                    file.mime_type = m.to_owned();
+                }
+                if file.media_metadata.is_none() {
+                    if let Some(mm_val) = val.get("media_metadata") {
+                        if let Ok(mm) = serde_json::from_value::<MediaMetadata>(mm_val.clone()) {
+                            file.media_metadata = Some(mm);
+                        }
+                    }
+                }
             }
         }
     }
+    file.name = apply_conflict_label(&file.name, file.conflict_label.as_deref());
 }
 
 struct EngineChunkFetcher {

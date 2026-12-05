@@ -1,12 +1,13 @@
 //! Chunk & shard allocation, health transitions, backup records, and GC queries.
 
-use aether_domain::{Chunk, RsCodec, Shard, ShardStatus};
+use aether_domain::{Chunk, JobType, RsCodec, Shard, ShardStatus};
 use chrono::{DateTime, Utc};
 use sqlx::Row;
 
+use crate::jobs::DeleteShardPayload;
 use crate::{
-    now_rfc3339, parse_dt, parse_rs_codec, parse_shard_status, rs_codec_str, shard_status_str,
-    to_i64, to_u16, to_u32, to_u64, AetherStore, StoreError,
+    job_type_str, now_rfc3339, parse_dt, parse_rs_codec, parse_shard_status, rs_codec_str,
+    shard_status_str, to_i64, to_u16, to_u32, to_u64, AetherStore, StoreError,
 };
 
 /// Input for idempotent chunk + shard allocation.
@@ -327,5 +328,101 @@ impl AetherStore {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// Atomically replace a chunk's erasure profile and shards (used by storage migration),
+    /// enqueuing `DeleteShard` outbox jobs for every previously uploaded shard.
+    pub async fn replace_chunk_profile_and_shards(
+        &self,
+        chunk_id: i64,
+        data_shards: u16,
+        parity_shards: u16,
+        rs_codec: RsCodec,
+        new_shards: &[(u16, i64, String, [u8; 32])],
+    ) -> Result<usize, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let old_rows = sqlx::query(
+            "SELECT s.provider_id, s.provider_file_id, s.status,
+                    sb.provider_id AS backup_provider_id, sb.object_key AS backup_key
+             FROM shards s
+             LEFT JOIN shard_backups sb ON sb.shard_id = s.id
+             WHERE s.chunk_id = ?",
+        )
+        .bind(chunk_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let now = now_rfc3339();
+        let mut delete_jobs = 0usize;
+        for r in old_rows {
+            let status: String = r.try_get("status")?;
+            let provider_file_id: String = r.try_get("provider_file_id")?;
+            let provider_id: i64 = r.try_get("provider_id")?;
+            let backup_provider_id: Option<i64> = r.try_get("backup_provider_id")?;
+            let backup_key: Option<String> = r.try_get("backup_key")?;
+            if status == shard_status_str(ShardStatus::Pending) && backup_key.is_none() {
+                continue;
+            }
+            if provider_file_id == "pending" && backup_key.is_none() {
+                continue;
+            }
+            let payload = DeleteShardPayload {
+                provider_id,
+                provider_file_id,
+                backup_provider_id,
+                backup_object_key: backup_key,
+            };
+            let payload_json = serde_json::to_string(&payload)?;
+            sqlx::query(
+                "INSERT INTO jobs (
+                    job_type, payload_json, status, attempts, max_attempts,
+                    next_run_at, created_at, updated_at
+                 ) VALUES (?, ?, 'queued', 0, 10, ?, ?, ?)",
+            )
+            .bind(job_type_str(JobType::DeleteShard))
+            .bind(payload_json)
+            .bind(&now)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+            delete_jobs += 1;
+        }
+
+        sqlx::query("DELETE FROM shards WHERE chunk_id = ?")
+            .bind(chunk_id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query(
+            "UPDATE chunks SET data_shards = ?, parity_shards = ?, rs_codec = ? WHERE id = ?",
+        )
+        .bind(i64::from(data_shards))
+        .bind(i64::from(parity_shards))
+        .bind(rs_codec_str(rs_codec))
+        .bind(chunk_id)
+        .execute(&mut *tx)
+        .await?;
+
+        for (shard_index, provider_id, provider_file_id, hash) in new_shards {
+            sqlx::query(
+                "INSERT INTO shards (
+                    chunk_id, shard_index, provider_id, provider_file_id,
+                    blake3_hash, status, created_at, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, 'healthy', ?, ?)",
+            )
+            .bind(chunk_id)
+            .bind(i64::from(*shard_index))
+            .bind(*provider_id)
+            .bind(provider_file_id)
+            .bind(hash.as_slice())
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(delete_jobs)
     }
 }

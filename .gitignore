@@ -69,6 +69,9 @@ Thumbs.db
 *.bin
 *.exe
 *.ps1
+!packaging/**/*.ps1
+!apps/android/packaging/*.ps1
+dist/
 test*.js
 test*.ts
 archive/

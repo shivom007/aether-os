@@ -17,6 +17,8 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
@@ -44,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.navigation.NavController
+import com.aetheros.nativebridge.BiometricAuthHelper
 import com.aetheros.ui.components.CloudyCard
 import com.aetheros.ui.components.ConfirmDeleteDialog
 import com.aetheros.ui.components.PassphrasePrompt
@@ -104,13 +107,31 @@ fun FileBrowserScreen(
     }
 
     if (showUnlockDialog) {
+        val hasBio = remember(volumeId) { viewModel.hasBiometricKey() }
         PassphrasePrompt(
             title = "Unlock \"$vaultName\"",
             message = "Enter your passphrase to unlock this vault on this device.",
             isLoading = isLoading,
             errorMessage = error,
+            hasBiometricKey = hasBio,
+            onBiometricUnlock = {
+                BiometricAuthHelper.authenticate(
+                    context = context,
+                    title = "Unlock \"$vaultName\"",
+                    subtitle = "Confirm biometrics or device PIN to unlock vault",
+                    onSuccess = {
+                        viewModel.unlockBiometrically()
+                        showUnlockDialog = false
+                    },
+                    onError = {}
+                )
+            },
+            onConfirmWithRemember = { pass, rememberBio ->
+                viewModel.unlockVault(pass, rememberBio)
+                showUnlockDialog = false
+            },
             onConfirm = { pass ->
-                viewModel.unlockVault(pass)
+                viewModel.unlockVault(pass, false)
                 showUnlockDialog = false
             },
             onCancel = { showUnlockDialog = false }
@@ -187,7 +208,10 @@ fun FileBrowserScreen(
                 val encodedName = Uri.encode(file.name)
                 navController.navigate("video/${file.id}/$encodedName")
             }
-            file.isImage -> viewModel.previewImageFile(context, file)
+            file.isImage -> {
+                val curFolderId = path.lastOrNull()?.id ?: -1L
+                navController.navigate("gallery/$volumeId/${file.id}?folderId=$curFolderId")
+            }
             else -> {
                 pendingExportFile = file
                 exportLauncher.launch(file.name)
@@ -406,6 +430,11 @@ fun FileBrowserScreen(
                                     exportLauncher.launch(item.name)
                                 }
                             },
+                            onTogglePin = {
+                                if (item is AetherItem.File) {
+                                    viewModel.toggleFilePinned(item)
+                                }
+                            },
                             onDelete = { pendingDeleteItem = item }
                         )
                     }
@@ -465,11 +494,24 @@ private fun BrowserGridTile(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Text(
-                text = if (item is AetherItem.File) item.size else "Folder",
-                style = MaterialTheme.typography.bodySmall,
-                color = palette.fog
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = if (item is AetherItem.File) item.size else "Folder",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.fog
+                )
+                if (item is AetherItem.File && item.isPinned) {
+                    Icon(
+                        Icons.Default.CloudDone,
+                        contentDescription = "Offline pinned",
+                        tint = palette.accentText,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+            }
         }
     }
 }
@@ -480,6 +522,7 @@ private fun BrowserListRow(
     thumbnail: ImageBitmap?,
     onClick: () -> Unit,
     onDownload: () -> Unit,
+    onTogglePin: () -> Unit,
     onDelete: () -> Unit
 ) {
     val palette = LocalAetherPalette.current
@@ -524,13 +567,39 @@ private fun BrowserListRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Text(
-                    text = if (item is AetherItem.File) item.size else "Folder",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.fog
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = if (item is AetherItem.File) item.size else "Folder",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.fog
+                    )
+                    if (item is AetherItem.File && item.isPinned) {
+                        Text(
+                            text = "Offline",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.accentText
+                        )
+                    }
+                    if (item is AetherItem.File && !item.conflictLabel.isNullOrBlank()) {
+                        Text(
+                            text = "Conflict copy",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.brass
+                        )
+                    }
+                }
             }
             if (item is AetherItem.File) {
+                IconButton(onClick = onTogglePin) {
+                    Icon(
+                        imageVector = if (item.isPinned) Icons.Default.CloudDone else Icons.Default.CloudDownload,
+                        contentDescription = if (item.isPinned) "Unpin offline" else "Pin for offline",
+                        tint = if (item.isPinned) palette.accentText else palette.fog
+                    )
+                }
                 IconButton(onClick = onDownload) {
                     Icon(Icons.Default.Download, contentDescription = "Save copy", tint = palette.fog)
                 }

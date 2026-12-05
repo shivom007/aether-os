@@ -1,9 +1,9 @@
 package com.aetheros
 
 import android.os.Bundle
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -37,6 +37,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.aetheros.ui.screens.FileBrowserScreen
 import com.aetheros.ui.screens.HomeScreen
+import com.aetheros.ui.screens.ImageGalleryScreen
 import com.aetheros.ui.screens.ProvidersScreen
 import com.aetheros.ui.screens.SettingsScreen
 import com.aetheros.ui.screens.TransfersScreen
@@ -63,7 +64,7 @@ private val TOP_TABS = listOf(
 )
 
 @AndroidEntryPoint
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     @Inject
     lateinit var appearanceRepository: AppearanceRepository
 
@@ -181,6 +182,27 @@ fun AetherAppShell() {
                     VideoPlayerScreen(
                         fileId = fileId,
                         fileName = fileName,
+                        navController = navController
+                    )
+                }
+                composable(
+                    route = "gallery/{volumeId}/{fileId}?folderId={folderId}",
+                    arguments = listOf(
+                        navArgument("volumeId") { type = NavType.StringType },
+                        navArgument("fileId") { type = NavType.LongType },
+                        navArgument("folderId") {
+                            type = NavType.LongType
+                            defaultValue = -1L
+                        }
+                    )
+                ) { entry ->
+                    val volumeId = entry.arguments?.getString("volumeId") ?: return@composable
+                    val fileId = entry.arguments?.getLong("fileId") ?: return@composable
+                    val fid = entry.arguments?.getLong("folderId") ?: -1L
+                    ImageGalleryScreen(
+                        volumeId = volumeId,
+                        initialFileId = fileId,
+                        folderId = if (fid > 0) fid else null,
                         navController = navController
                     )
                 }

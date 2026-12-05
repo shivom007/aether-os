@@ -677,3 +677,150 @@ async fn upload_probes_media_seals_thumbnail_and_streams_seekable_chunks() {
     engine.lock_volume(&vol.id);
     assert_eq!(engine.media_cache_stats().entries, 0);
 }
+
+#[tokio::test]
+async fn recovery_kit_offline_pins_and_storage_migration_roundtrip() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("engine.db");
+    let prov_a_dir = dir.path().join("prov_a");
+    let prov_b_dir = dir.path().join("prov_b");
+    let engine = AetherEngine::open(&db_path, secrets()).await.unwrap();
+
+    let prov_a = engine
+        .add_provider(
+            ProviderKind::Local,
+            "local-a",
+            &ProviderConfig::Local {
+                root_dir: prov_a_dir.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let prov_b = engine
+        .add_provider(
+            ProviderKind::Local,
+            "local-b",
+            &ProviderConfig::Local {
+                root_dir: prov_b_dir.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let pass = SecretString::from("recovery-and-migrate-pass".to_owned());
+    let vol = engine
+        .create_volume(
+            "MigrateVault",
+            "",
+            VolumeKind::Enterprise,
+            Some(prov_a.id),
+            1,
+            0,
+            &pass,
+        )
+        .await
+        .unwrap();
+
+    let payload = deterministic_bytes(700_000);
+    let src_path = dir.path().join("report.bin");
+    tokio::fs::write(&src_path, &payload).await.unwrap();
+    let uploaded = engine
+        .upload_file(
+            &vol.id,
+            None,
+            &src_path,
+            "application/octet-stream",
+            UploadOptions {
+                chunk_size_override: Some(256 * 1024),
+                skip_media_probe: true,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    // 1. Recovery Kit generate + lock + recover
+    assert!(!engine.has_recovery_kit(&vol.id).await.unwrap());
+    let kit = engine.generate_volume_recovery_kit(&vol.id).await.unwrap();
+    assert!(kit.recovery_key.starts_with("AETH-"));
+    assert!(engine.has_recovery_kit(&vol.id).await.unwrap());
+    engine.lock_volume(&vol.id);
+    assert!(!engine.is_volume_unlocked(&vol.id));
+    assert!(engine
+        .recover_volume_with_kit(&vol.id, "AETH-AAAA-BBBB-CCCC", false)
+        .await
+        .is_err());
+    engine
+        .recover_volume_with_kit(&vol.id, &kit.recovery_key, false)
+        .await
+        .unwrap();
+    assert!(engine.is_volume_unlocked(&vol.id));
+
+    // 2. Migrate Enterprise prov_a (1+0) -> Enterprise prov_b (1+0), then Standard (2+1)
+    let migrated_1 = engine
+        .migrate_volume_storage(
+            &vol.id,
+            VolumeKind::Enterprise,
+            Some(prov_b.id),
+            1,
+            0,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(migrated_1, 3);
+    engine.drain_jobs().await.unwrap();
+
+    let migrated_2 = engine
+        .migrate_volume_storage(
+            &vol.id,
+            VolumeKind::Standard,
+            None,
+            2,
+            1,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(migrated_2, 3);
+    let _ = engine.drain_jobs().await.unwrap();
+
+    let health = engine.get_volume_health(&vol.id).await.unwrap();
+    assert_eq!(health.total_chunks, 3);
+    assert_eq!(health.at_risk_chunks, 0);
+    assert_eq!(health.healthy_shards, 9);
+
+    // 3. Offline pin -> delete remote shards from providers -> read still works ONLY while unlocked
+    engine
+        .pin_file_offline(uploaded.id, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(engine.list_pinned_file_ids().await.unwrap(), vec![uploaded.id]);
+
+    let pins_dir = engine.offline_pins_dir().unwrap();
+    let mut entries = tokio::fs::read_dir(pins_dir).await.unwrap();
+    let first_pin = entries.next_entry().await.unwrap().unwrap().path();
+    let sealed_bytes = tokio::fs::read(&first_pin).await.unwrap();
+    assert_ne!(&sealed_bytes[..payload.len().min(64)], &payload[..payload.len().min(64)]);
+
+    // Simulate both storage providers unreachable / physically wiped
+    tokio::fs::remove_dir_all(&prov_a_dir).await.unwrap();
+    tokio::fs::remove_dir_all(&prov_b_dir).await.unwrap();
+
+    let dl_path = dir.path().join("offline_restored.bin");
+    engine
+        .download_file(uploaded.id, &dl_path, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(tokio::fs::read(&dl_path).await.unwrap(), payload);
+
+    // Unpin & lock verifies zero plaintext residue
+    engine.lock_volume(&vol.id);
+    assert!(engine
+        .download_file(uploaded.id, &dir.path().join("fail.bin"), CancellationToken::new())
+        .await
+        .is_err());
+    engine.unpin_file_offline(uploaded.id).await.unwrap();
+    assert!(engine.list_pinned_file_ids().await.unwrap().is_empty());
+}

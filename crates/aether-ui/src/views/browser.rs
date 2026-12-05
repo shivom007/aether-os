@@ -416,11 +416,24 @@ pub fn view<'a>(state: &'a AppState, volume_id: &'a VolumeId) -> Element<'a, Mes
                 .style(theme::preview_tile_button)
                 .on_press(primary_click);
 
+                let pinned = state.pinned_file_ids.contains(&file.id);
+                let mut status_badges = row![
+                    theme::ui_text(format_bytes(file.size_bytes), 11.0).color(p.fog),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center);
+                if pinned {
+                    status_badges = status_badges.push(theme::ui_text("• Offline", 11.0).color(p.accent_text));
+                }
+                if file.conflict_label.is_some() {
+                    status_badges = status_badges.push(theme::ui_text("• Conflict", 11.0).color(p.brass));
+                }
+
                 let footer = row![
                     icons::icon(kind_icon, 15.0, tint),
                     column![
                         theme::ui_semibold(&file.name, 13.0).color(p.text),
-                        theme::ui_text(format_bytes(file.size_bytes), 11.0).color(p.fog),
+                        status_badges,
                     ]
                     .spacing(2)
                     .width(Length::Fill),
@@ -459,6 +472,20 @@ pub fn view<'a>(state: &'a AppState, volume_id: &'a VolumeId) -> Element<'a, Mes
                         );
                     }
                     menu_col = menu_col
+                        .push(
+                            button(
+                                row![
+                                    icons::icon(Icon::Shield, 12.0, if pinned { p.accent_text } else { p.text }),
+                                    theme::ui_text(if pinned { "Unpin offline" } else { "Pin offline" }, 12.0),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center),
+                            )
+                            .width(Length::Fill)
+                            .padding([5, 8])
+                            .style(theme::outline_button)
+                            .on_press(Message::ToggleFilePinned(file.id, !pinned)),
+                        )
                         .push(
                             button(
                                 row![
@@ -562,7 +589,18 @@ pub fn view<'a>(state: &'a AppState, volume_id: &'a VolumeId) -> Element<'a, Mes
                 );
             }
 
+            let pinned = state.pinned_file_ids.contains(&file.id);
             file_actions = file_actions
+                .push(
+                    button(icons::icon(
+                        Icon::Shield,
+                        13.0,
+                        if pinned { p.accent_text } else { p.fog },
+                    ))
+                    .padding([5, 7])
+                    .style(theme::ghost_button)
+                    .on_press(Message::ToggleFilePinned(file.id, !pinned)),
+                )
                 .push(
                     button(icons::icon(Icon::Info, 13.0, p.fog))
                         .padding([5, 7])
@@ -582,21 +620,29 @@ pub fn view<'a>(state: &'a AppState, volume_id: &'a VolumeId) -> Element<'a, Mes
                         .on_press(Message::DeleteFile(file.id)),
                 );
 
+            let mut name_row = row![
+                icons::icon(kind_icon, 16.0, tint),
+                theme::ui_medium(&file.name, 13.0).color(p.text),
+            ]
+            .width(Length::Fill)
+            .spacing(10)
+            .align_y(Alignment::Center);
+            if pinned {
+                name_row = name_row.push(theme::ui_text("Offline", 11.0).color(p.accent_text));
+            }
+            if file.conflict_label.is_some() {
+                name_row = name_row.push(theme::ui_text("Conflict", 11.0).color(p.brass));
+            }
+
             table = table.push(
                 container(
                     row![
-                        row![
-                            icons::icon(kind_icon, 16.0, tint),
-                            theme::ui_medium(&file.name, 13.0).color(p.text),
-                        ]
-                        .width(Length::Fill)
-                        .spacing(10)
-                        .align_y(Alignment::Center),
+                        name_row,
                         theme::ui_text(format_bytes(file.size_bytes), 12.0)
                             .color(p.fog)
                             .width(Length::Fixed(90.0)),
                         container(file_actions)
-                            .width(Length::Fixed(210.0))
+                            .width(Length::Fixed(240.0))
                             .align_x(iced::alignment::Horizontal::Right),
                     ]
                     .width(Length::Fill)

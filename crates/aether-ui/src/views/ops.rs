@@ -476,24 +476,47 @@ pub fn settings_view<'a>(state: &'a AppState) -> Element<'a, Message> {
     .style(theme::card_style);
 
     let performance_card = container(
-        row![
-            column![
-                theme::ui_semibold("Show performance", 15.0).color(p.text),
-                theme::ui_text(
-                    "Display the frame rate and provider latency bar along the bottom of the window.",
-                    12.0,
-                )
-                .color(p.fog),
+        column![
+            row![
+                column![
+                    theme::ui_semibold("Show performance", 15.0).color(p.text),
+                    theme::ui_text(
+                        "Display the frame rate and provider latency bar along the bottom of the window.",
+                        12.0,
+                    )
+                    .color(p.fog),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+                toggler(state.show_performance)
+                    .on_toggle(Message::ToggleShowPerformance)
+                    .style(theme::toggler_style),
             ]
-            .spacing(4)
-            .width(Length::Fill),
-            toggler(state.show_performance)
-                .on_toggle(Message::ToggleShowPerformance)
-                .style(theme::toggler_style),
+            .width(Length::Fill)
+            .spacing(16)
+            .align_y(Alignment::Center),
+            theme::hairline_divider(),
+            row![
+                column![
+                    theme::ui_semibold("Minimize to system tray on close", 15.0).color(p.text),
+                    theme::ui_text(
+                        "Keep encrypted sync and the Tailscale peer server running in the tray when you close the window.",
+                        12.0,
+                    )
+                    .color(p.fog),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+                toggler(state.appearance.minimize_to_tray)
+                    .on_toggle(Message::ToggleMinimizeToTray)
+                    .style(theme::toggler_style),
+            ]
+            .width(Length::Fill)
+            .spacing(16)
+            .align_y(Alignment::Center),
         ]
         .width(Length::Fill)
-        .spacing(16)
-        .align_y(Alignment::Center),
+        .spacing(12),
     )
     .width(Length::Fill)
     .padding(18)
@@ -778,14 +801,16 @@ pub fn settings_view<'a>(state: &'a AppState) -> Element<'a, Message> {
                     "Paired".to_owned()
                 };
                 let dot_color = if dev.revoked { p.danger } else { p.accent };
-                let mut dev_row = row![
-                    column![
-                        theme::ui_semibold(&dev.device_name, 13.0).color(p.text),
-                        theme::status_dot(dot_color, status_label),
-                    ]
-                    .spacing(3)
-                    .width(Length::Fill),
+                let mut dev_meta = column![
+                    theme::ui_semibold(&dev.device_name, 13.0).color(p.text),
+                    theme::status_dot(dot_color, status_label),
                 ]
+                .spacing(3)
+                .width(Length::Fill);
+                if let Some(ref via) = dev.paired_via {
+                    dev_meta = dev_meta.push(theme::ui_text(via, 11.0).color(p.fog));
+                }
+                let mut dev_row = row![dev_meta]
                 .width(Length::Fill)
                 .spacing(10)
                 .align_y(Alignment::Center);

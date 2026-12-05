@@ -20,6 +20,13 @@
   ./packaging/linux/build-appimage.sh 0.1.0
   ```
 
+## Android (Release APK + R8 + SHA-256)
+- Builds ARM64 & x86_64 Rust JNI libraries, runs Android unit tests, enables R8 code shrinking (`apps/android/app/proguard-rules.pro`), and signs the release APK:
+  ```powershell
+  .\apps\android\packaging\build-android-release.ps1
+  ```
+- Optional Play/release signing: set `AETHER_KEYSTORE_PATH`, `AETHER_KEYSTORE_PASS`, `AETHER_KEY_ALIAS`, and `AETHER_KEY_PASS` (falls back to debug keystore when unset).
+
 ## Native Virtual Drive Mounting (`aether-vfs`)
 Unlocked volumes can be mounted from the **Volumes** view (**Mount Drive**). `aether-vfs` binds a localhost-only WebDAV server gated by a per-session 128-bit random token and writes all pending edits through an `AES-256-GCM` encrypted local write-back staging store. Locking a volume, triggering **Panic Lock All**, idle auto-lock timeout, or shutting down `aether-desktop` immediately unmounts active drives and purges staging + dentry caches.
 

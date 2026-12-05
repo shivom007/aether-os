@@ -13,15 +13,18 @@ use std::time::{Duration, Instant};
 
 use aether_domain::ProviderKind;
 use aether_engine::AetherEngine;
-use aether_providers::{LocalFsProvider, ProviderConfig, ProviderError, StorageProvider};
+use aether_providers::{
+    open_peer_transport_blob, seal_peer_transport_blob, LocalFsProvider, ProviderConfig,
+    ProviderError, StorageProvider, PEER_BLOB_ACCEPT_ENC_HEADER, PEER_BLOB_ENC_HEADER,
+};
 use aether_store::PairedDeviceRecord;
 use aether_sync::{
     generate_random_secret_b64url, hash_bearer_token, open_json_bundle, seal_json_bundle,
-    verify_pairing_proof, PairRequest, PairResponseBundle, PairingPayload, PeerClient,
-    PeerHealthResponse, PeerSyncRequest, PeerSyncResponse, SealedPairResponse,
-    SyncedProviderPayload,
+    verify_pairing_proof, DelegatedPairingResponse, PairRequest, PairResponseBundle,
+    PairingPayload, PeerClient, PeerHealthResponse, PeerSyncRequest, PeerSyncResponse,
+    SealedPairResponse, SyncedProviderPayload,
 };
-use aether_ui::{UiPairedDevice, UiPairingSession, UiPeerState};
+use aether_ui::{UiEvent, UiPairedDevice, UiPairingSession, UiPeerState};
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::header::{ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
@@ -33,6 +36,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -40,6 +44,7 @@ use uuid::Uuid;
 pub const DEFAULT_PEER_PORT: u16 = 17443;
 
 const PAIRING_TTL: Duration = Duration::from_secs(120);
+const LOCAL_FOCUS_HEADER: &str = "x-aether-focus";
 
 #[derive(Clone)]
 struct ActivePairing {
@@ -49,6 +54,7 @@ struct ActivePairing {
     expires_at_instant: Instant,
     expires_at_rfc3339: String,
     desktop_name: String,
+    origin_device_name: Option<String>,
 }
 
 #[derive(Clone)]
@@ -63,6 +69,7 @@ struct PeerServerInner {
     advertised_url: RwLock<String>,
     active_pairing: Mutex<Option<ActivePairing>>,
     sync_notify: tokio::sync::broadcast::Sender<()>,
+    focus_sink: Mutex<Option<(String, mpsc::UnboundedSender<UiEvent>)>>,
 }
 
 /// Handle controlling the embedded Desktop Tailscale/LAN peer sync server.
@@ -99,6 +106,7 @@ impl PeerServerHandle {
             advertised_url: RwLock::new(initial_url),
             active_pairing: Mutex::new(None),
             sync_notify,
+            focus_sink: Mutex::new(None),
         });
 
         let state = PeerServerState {
@@ -109,7 +117,9 @@ impl PeerServerHandle {
         let app = Router::new()
             .route("/peer/health", get(health_handler))
             .route("/peer/pair", post(pair_handler))
+            .route("/peer/pairing-sessions", post(delegated_pairing_handler))
             .route("/peer/sync", post(sync_handler))
+            .route("/local/focus", post(local_focus_handler))
             .route(
                 "/peer/blobs/{provider_id}/{shard_name}",
                 get(get_blob_handler)
@@ -148,6 +158,18 @@ impl PeerServerHandle {
             .read()
             .map(|g| g.clone())
             .unwrap_or_else(|_| format!("http://127.0.0.1:{}", self.inner.listen_addr.port()))
+    }
+
+    /// Current bound TCP port of the embedded peer server.
+    pub fn listen_port(&self) -> u16 {
+        self.inner.listen_addr.port()
+    }
+
+    /// Attach the desktop UI focus channel and secret used by single-instance wakeup requests.
+    pub fn enable_local_focus(&self, secret: String, evt_tx: mpsc::UnboundedSender<UiEvent>) {
+        if let Ok(mut g) = self.inner.focus_sink.lock() {
+            *g = Some((secret, evt_tx));
+        }
     }
 
     /// Subscribe to notifications emitted whenever a mobile peer pairs or syncs.
@@ -239,37 +261,7 @@ impl PeerServerHandle {
 
     /// Generate a fresh single-use 2-minute QR pairing session.
     pub fn generate_pairing_session(&self) -> Result<UiPairingSession, String> {
-        let pairing_id = Uuid::new_v4().to_string();
-        let secret_b64 = generate_random_secret_b64url();
-        let url = self.advertised_url();
-
-        let payload = PairingPayload {
-            url,
-            pairing_id: pairing_id.clone(),
-            pairing_secret_b64: secret_b64.to_string(),
-            desktop_name: self.inner.desktop_name.clone(),
-        };
-        let secret = payload.secret_bytes().map_err(|e| e.to_string())?;
-        let pairing_uri = payload.to_uri().map_err(|e| e.to_string())?;
-        let expires_at_dt: DateTime<Utc> =
-            Utc::now() + chrono::Duration::seconds(i64::try_from(PAIRING_TTL.as_secs()).unwrap_or(120));
-        let expires_at_rfc3339 = expires_at_dt.to_rfc3339();
-
-        let session = ActivePairing {
-            pairing_id,
-            secret: *secret,
-            pairing_uri: pairing_uri.clone(),
-            expires_at_instant: Instant::now() + PAIRING_TTL,
-            expires_at_rfc3339: expires_at_rfc3339.clone(),
-            desktop_name: self.inner.desktop_name.clone(),
-        };
-        if let Ok(mut g) = self.inner.active_pairing.lock() {
-            *g = Some(session);
-        }
-        Ok(UiPairingSession {
-            pairing_uri,
-            expires_at: expires_at_rfc3339,
-        })
+        generate_pairing_session_inner(&self.inner, None)
     }
 
     /// Cancel any active unused pairing session.
@@ -312,6 +304,7 @@ impl PeerServerHandle {
                 device_name: d.device_name,
                 last_seen_at: d.last_seen_at,
                 revoked: d.revoked,
+                paired_via: d.paired_via,
             })
             .collect();
 
@@ -322,6 +315,48 @@ impl PeerServerHandle {
             paired_devices,
         }
     }
+}
+
+fn generate_pairing_session_inner(
+    inner: &PeerServerInner,
+    origin_device_name: Option<String>,
+) -> Result<UiPairingSession, String> {
+    let pairing_id = Uuid::new_v4().to_string();
+    let secret_b64 = generate_random_secret_b64url();
+    let url = inner
+        .advertised_url
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| format!("http://127.0.0.1:{}", inner.listen_addr.port()));
+
+    let payload = PairingPayload {
+        url,
+        pairing_id: pairing_id.clone(),
+        pairing_secret_b64: secret_b64.to_string(),
+        desktop_name: inner.desktop_name.clone(),
+    };
+    let secret = payload.secret_bytes().map_err(|e| e.to_string())?;
+    let pairing_uri = payload.to_uri().map_err(|e| e.to_string())?;
+    let expires_at_dt: DateTime<Utc> =
+        Utc::now() + chrono::Duration::seconds(i64::try_from(PAIRING_TTL.as_secs()).unwrap_or(120));
+    let expires_at_rfc3339 = expires_at_dt.to_rfc3339();
+
+    let session = ActivePairing {
+        pairing_id,
+        secret: *secret,
+        pairing_uri: pairing_uri.clone(),
+        expires_at_instant: Instant::now() + PAIRING_TTL,
+        expires_at_rfc3339: expires_at_rfc3339.clone(),
+        desktop_name: inner.desktop_name.clone(),
+        origin_device_name,
+    };
+    if let Ok(mut g) = inner.active_pairing.lock() {
+        *g = Some(session);
+    }
+    Ok(UiPairingSession {
+        pairing_uri,
+        expires_at: expires_at_rfc3339,
+    })
 }
 
 fn detect_default_peer_url(port: u16) -> String {
@@ -483,10 +518,21 @@ async fn pair_handler(
 
     let device_token = generate_random_secret_b64url().to_string();
     let token_hash = hash_bearer_token(&device_token);
+    let paired_via = session
+        .origin_device_name
+        .as_deref()
+        .map(|d| format!("Paired via {d}"))
+        .or_else(|| req.paired_via.clone())
+        .or_else(|| Some("Paired directly with Desktop".to_owned()));
     state
         .engine
         .store()
-        .register_paired_device(&req.device_id, req.device_name.trim(), &token_hash)
+        .register_paired_device_with_via(
+            &req.device_id,
+            req.device_name.trim(),
+            &token_hash,
+            paired_via.as_deref(),
+        )
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
@@ -522,6 +568,55 @@ async fn pair_handler(
         desktop_name: session.desktop_name,
         encrypted_bundle_b64,
     }))
+}
+
+async fn delegated_pairing_handler(
+    State(state): State<PeerServerState>,
+    headers: HeaderMap,
+) -> Result<Json<DelegatedPairingResponse>, Response> {
+    let (device, _token) = authenticate_bearer(&headers, &state.engine).await?;
+    let session = generate_pairing_session_inner(&state.inner, Some(device.device_name))
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(DelegatedPairingResponse {
+        pairing_uri: session.pairing_uri,
+        expires_at: session.expires_at,
+        desktop_name: state.inner.desktop_name.clone(),
+    }))
+}
+
+async fn local_focus_handler(
+    State(state): State<PeerServerState>,
+    headers: HeaderMap,
+) -> StatusCode {
+    let supplied = headers
+        .get(LOCAL_FOCUS_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let guard = match state.inner.focus_sink.lock() {
+        Ok(g) => g,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    let Some((ref expected, ref tx)) = *guard else {
+        return StatusCode::NOT_FOUND;
+    };
+    if constant_time_str_eq(expected, supplied) {
+        let _ = tx.send(UiEvent::RestoreWindow);
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::UNAUTHORIZED
+    }
+}
+
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() || ab.is_empty() {
+        return false;
+    }
+    ab.iter()
+        .zip(bb.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
 }
 
 async fn apply_peer_providers(
@@ -671,7 +766,7 @@ async fn get_blob_handler(
     headers: HeaderMap,
     Path((provider_id, shard_name)): Path<(i64, String)>,
 ) -> Result<Response, Response> {
-    let (_dev, _) = authenticate_bearer(&headers, &state.engine).await?;
+    let (_dev, token) = authenticate_bearer(&headers, &state.engine).await?;
     let local = resolve_local_provider(&state.engine, provider_id).await?;
 
     let decoded_name = urlencoding::decode(&shard_name)
@@ -693,6 +788,26 @@ async fn get_blob_handler(
     let total_len = meta.len();
 
     let requested_range = parse_range_header(&headers, total_len);
+    let wants_enc = headers
+        .get(PEER_BLOB_ACCEPT_ENC_HEADER)
+        .and_then(|v| v.to_str().ok())
+        == Some("1");
+    if requested_range.is_none() && wants_enc {
+        let plain = tokio::fs::read(&full_path)
+            .await
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let sealed = seal_peer_transport_blob(&token, &decoded_name, &plain)
+            .map_err(map_provider_err)?;
+        let len = sealed.len();
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_LENGTH, len)
+            .header(PEER_BLOB_ENC_HEADER, HeaderValue::from_static("1"))
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"))
+            .body(Body::from(sealed))
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+    }
+
     let stream = local
         .download_shard(&decoded_name, requested_range.clone(), CancellationToken::new())
         .await
@@ -728,14 +843,27 @@ async fn put_blob_handler(
     Path((provider_id, shard_name)): Path<(i64, String)>,
     body: Bytes,
 ) -> Result<StatusCode, Response> {
-    let (_dev, _) = authenticate_bearer(&headers, &state.engine).await?;
+    let (_dev, token) = authenticate_bearer(&headers, &state.engine).await?;
     let local = resolve_local_provider(&state.engine, provider_id).await?;
     let decoded_name = urlencoding::decode(&shard_name)
         .map(|c| c.into_owned())
         .unwrap_or(shard_name);
 
-    let len = body.len() as u64;
-    let stream = aether_providers::bytes_to_stream(body, 256 * 1024);
+    let is_enc = headers
+        .get(PEER_BLOB_ENC_HEADER)
+        .and_then(|v| v.to_str().ok())
+        == Some("1");
+    let plain_bytes = if is_enc {
+        Bytes::from(
+            open_peer_transport_blob(&token, &decoded_name, &body)
+                .map_err(map_provider_err)?,
+        )
+    } else {
+        body
+    };
+
+    let len = plain_bytes.len() as u64;
+    let stream = aether_providers::bytes_to_stream(plain_bytes, 256 * 1024);
     local
         .upload_shard(&decoded_name, len, stream, CancellationToken::new())
         .await
@@ -903,6 +1031,53 @@ mod tests {
             )
             .await;
         assert!(sync_res.is_err());
+
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn delegated_pairing_and_encrypted_wire_blob_roundtrip() {
+        let desk_dir = TempDir::new().unwrap();
+        let secrets = Arc::new(MemorySecretStore::from_bytes([0x55u8; 32]));
+        let desk_engine = AetherEngine::open(&desk_dir.path().join("desk.db"), secrets)
+            .await
+            .unwrap();
+        let shutdown = CancellationToken::new();
+        let peer_handle = PeerServerHandle::start(
+            desk_engine.clone(),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            None,
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let listen = format!("http://{}", peer_handle.inner.listen_addr);
+        peer_handle.set_advertised_url(listen.clone());
+
+        let client = PeerClient::new();
+        let initial_qr = peer_handle.generate_pairing_session().unwrap();
+        let parsed_1 = PairingPayload::parse(&initial_qr.pairing_uri).unwrap();
+        let (bundle_1, _) = client
+            .pair_with_desktop(&parsed_1, "phone-1", "Pixel 9")
+            .await
+            .unwrap();
+
+        // Phone 1 delegates pairing to Phone 2 via POST /peer/pairing-sessions
+        let delegated = client
+            .request_delegated_pairing(&listen, &bundle_1.device_token)
+            .await
+            .unwrap();
+        let parsed_2 = PairingPayload::parse(&delegated.pairing_uri).unwrap();
+        let (_bundle_2, _) = client
+            .pair_with_desktop(&parsed_2, "phone-2", "Galaxy S25")
+            .await
+            .unwrap();
+
+        let devices = desk_engine.store().list_paired_devices().await.unwrap();
+        let dev1 = devices.iter().find(|d| d.device_id == "phone-1").unwrap();
+        let dev2 = devices.iter().find(|d| d.device_id == "phone-2").unwrap();
+        assert_eq!(dev1.paired_via.as_deref(), Some("Paired directly with Desktop"));
+        assert_eq!(dev2.paired_via.as_deref(), Some("Paired via Pixel 9"));
 
         shutdown.cancel();
     }

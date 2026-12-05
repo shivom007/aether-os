@@ -317,14 +317,40 @@ pub fn view<'a>(state: &'a AppState) -> Element<'a, Message> {
             passphrase,
         )),
         Modal::UnlockVolume {
+            volume_id,
             volume_name,
             passphrase,
             remember_in_keychain,
-            ..
+            use_recovery_key,
+            recovery_key,
         } => Some(volumes::unlock_volume_modal(
+            state,
+            volume_id,
             volume_name,
             passphrase,
             *remember_in_keychain,
+            *use_recovery_key,
+            recovery_key,
+        )),
+        Modal::RecoveryKitModal {
+            volume_name,
+            recovery_key,
+            ..
+        } => Some(volumes::recovery_kit_modal(volume_name, recovery_key)),
+        Modal::MigrateStorageModal {
+            volume_name,
+            kind,
+            target_provider_id,
+            data_shards,
+            parity_shards,
+            ..
+        } => Some(volumes::migrate_storage_modal(
+            state,
+            volume_name,
+            *kind,
+            *target_provider_id,
+            data_shards,
+            parity_shards,
         )),
         Modal::CreateFolder { name, .. } => Some(browser::create_folder_modal(name)),
         Modal::AddLocalProvider {

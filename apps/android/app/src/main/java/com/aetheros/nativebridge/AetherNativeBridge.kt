@@ -59,6 +59,8 @@ data class EngineFile(
     @SerializedName("size_bytes") val sizeBytes: Long = 0,
     @SerializedName("mime_type") val mimeType: String = "application/octet-stream",
     @SerializedName("has_thumbnail") val hasThumbnail: Boolean = false,
+    @SerializedName("is_pinned") val isPinned: Boolean = false,
+    @SerializedName("conflict_label") val conflictLabel: String? = null,
     @SerializedName("created_at") val createdAt: String = "",
     @SerializedName("updated_at") val updatedAt: String = ""
 )
@@ -149,6 +151,36 @@ data class EngineInfo(
     @SerializedName("unlocked_count") val unlockedCount: Int = 0
 )
 
+data class GeneratedPairingCode(
+    @SerializedName("pairing_uri") val pairingUri: String = "",
+    @SerializedName("expires_at") val expiresAt: String = "",
+    val mode: String = "desktop_delegated",
+    @SerializedName("host_name") val hostName: String = ""
+)
+
+data class PairedPeer(
+    @SerializedName("device_id") val deviceId: String = "",
+    @SerializedName("device_name") val deviceName: String = "",
+    @SerializedName("last_seen_at") val lastSeenAt: String? = null,
+    val revoked: Boolean = false,
+    @SerializedName("paired_via") val pairedVia: String? = null
+)
+
+data class RecoveryKitResult(
+    @SerializedName("recovery_key") val recoveryKey: String = "",
+    @SerializedName("volume_name") val volumeName: String = ""
+)
+
+data class VolumeHealth(
+    @SerializedName("total_chunks") val totalChunks: Int = 0,
+    @SerializedName("at_risk_chunks") val atRiskChunks: Int = 0,
+    @SerializedName("total_shards") val totalShards: Int = 0,
+    @SerializedName("healthy_shards") val healthyShards: Int = 0,
+    @SerializedName("missing_shards") val missingShards: Int = 0,
+    @SerializedName("corrupted_shards") val corruptedShards: Int = 0,
+    @SerializedName("pending_shards") val pendingShards: Int = 0
+)
+
 private data class Envelope<T>(
     val ok: Boolean = false,
     val data: T? = null,
@@ -187,6 +219,9 @@ object AetherEngineJson {
 
     fun listFilesType(): Type =
         envelopeType<List<EngineFile>>(TypeToken.getParameterized(List::class.java, EngineFile::class.java).type)
+
+    fun listPairedPeersType(): Type =
+        envelopeType<List<PairedPeer>>(TypeToken.getParameterized(List::class.java, PairedPeer::class.java).type)
 }
 
 object AetherNativeBridge {
@@ -258,4 +293,23 @@ object AetherNativeBridge {
     external fun nativeUnpairDesktop(): String
     external fun nativeSetMobilePeerHost(host: String): String
     external fun nativeEngineInfo(): String
+
+    external fun nativeGenerateDevicePairingCode(preferDirect: Boolean): String
+    external fun nativeListPairedPeers(): String
+    external fun nativeRevokePairedPeer(deviceId: String): String
+    external fun nativeExportVolumeKey(volumeId: String): ByteArray?
+    external fun nativeUnlockVolumeWithKey(volumeId: String, rawKey: ByteArray): String
+    external fun nativeGenerateRecoveryKit(volumeId: String): String
+    external fun nativeHasRecoveryKit(volumeId: String): String
+    external fun nativeRecoverVolume(volumeId: String, recoveryKey: String): String
+    external fun nativeGetVolumeHealth(volumeId: String): String
+    external fun nativeMigrateVolumeStorage(
+        volumeId: String,
+        kind: String,
+        targetProviderId: Long,
+        dataShards: Int,
+        parityShards: Int
+    ): String
+    external fun nativeSetFilePinned(fileId: Long, pinned: Boolean): String
+    external fun nativeListPinnedFileIds(): String
 }

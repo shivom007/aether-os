@@ -10,26 +10,34 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.HealthAndSafety
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.navigation.NavController
+import com.aetheros.nativebridge.BiometricAuthHelper
 import com.aetheros.nativebridge.EngineVolume
 import com.aetheros.ui.components.CloudyCard
 import com.aetheros.ui.components.ConfirmDeleteDialog
 import com.aetheros.ui.components.CreateVaultDialog
+import com.aetheros.ui.components.MigrateStorageDialog
 import com.aetheros.ui.components.PassphrasePrompt
+import com.aetheros.ui.components.RecoveryKitDialog
 import com.aetheros.ui.components.StatusDot
+import com.aetheros.ui.components.VaultHealthDialog
 import com.aetheros.ui.theme.LocalAetherPalette
 
 @Composable
@@ -38,16 +46,25 @@ fun VolumesScreen(
     viewModel: VolumesViewModel = hiltViewModel()
 ) {
     val palette = LocalAetherPalette.current
+    val context = LocalContext.current
     val vaults by viewModel.vaults.collectAsState()
     val providers by viewModel.providers.collectAsState()
     val isBusy by viewModel.isBusy.collectAsState()
     val dialogError by viewModel.dialogError.collectAsState()
     val statusBanner by viewModel.statusBanner.collectAsState()
+    val generatedRecoveryKit by viewModel.generatedRecoveryKit.collectAsState()
+    val vaultHealthTarget by viewModel.vaultHealthTarget.collectAsState()
 
     var searchQuery by remember { mutableStateOf("") }
     var showCreateDialog by remember { mutableStateOf(false) }
     var unlockTarget by remember { mutableStateOf<EngineVolume?>(null) }
+    var unlockTargetHasKit by remember { mutableStateOf(false) }
+    var migrateTarget by remember { mutableStateOf<EngineVolume?>(null) }
     var deleteTarget by remember { mutableStateOf<EngineVolume?>(null) }
+
+    LaunchedEffect(unlockTarget?.id) {
+        unlockTargetHasKit = unlockTarget?.let { viewModel.hasRecoveryKit(it.id) } ?: false
+    }
 
     val filtered = remember(vaults, searchQuery) {
         val q = searchQuery.trim().lowercase()
@@ -73,13 +90,42 @@ fun VolumesScreen(
     }
 
     unlockTarget?.let { target ->
+        val hasBio = remember(target.id) { viewModel.hasBiometricKey(target.id) }
         PassphrasePrompt(
             title = "Unlock \"${target.name}\"",
-            message = "Enter your passphrase to decrypt filenames and browse files.",
+            message = "Enter your passphrase or recover using a saved recovery key.",
             isLoading = isBusy,
             errorMessage = dialogError,
+            hasBiometricKey = hasBio,
+            hasRecoveryKit = unlockTargetHasKit,
+            onBiometricUnlock = {
+                BiometricAuthHelper.authenticate(
+                    context = context,
+                    title = "Unlock \"${target.name}\"",
+                    subtitle = "Confirm biometrics or device PIN to unlock vault",
+                    onSuccess = {
+                        viewModel.unlockBiometrically(target.id) {
+                            unlockTarget = null
+                            navController.navigate("browser/${target.id}")
+                        }
+                    },
+                    onError = { _ -> }
+                )
+            },
+            onRecoverWithKey = { recoveryKey ->
+                viewModel.recoverWithKey(target.id, recoveryKey) {
+                    unlockTarget = null
+                    navController.navigate("browser/${target.id}")
+                }
+            },
+            onConfirmWithRemember = { pass, rememberBio ->
+                viewModel.unlockVault(target.id, pass, rememberBio) {
+                    unlockTarget = null
+                    navController.navigate("browser/${target.id}")
+                }
+            },
             onConfirm = { pass ->
-                viewModel.unlockVault(target.id, pass) {
+                viewModel.unlockVault(target.id, pass, false) {
                     unlockTarget = null
                     navController.navigate("browser/${target.id}")
                 }
@@ -87,6 +133,44 @@ fun VolumesScreen(
             onCancel = {
                 viewModel.clearDialogError()
                 unlockTarget = null
+            }
+        )
+    }
+
+    generatedRecoveryKit?.let { kit ->
+        RecoveryKitDialog(
+            volumeName = kit.volumeName,
+            recoveryKey = kit.recoveryKey,
+            onDismiss = { viewModel.dismissRecoveryKit() }
+        )
+    }
+
+    vaultHealthTarget?.let { (vault, health) ->
+        VaultHealthDialog(
+            vaultName = vault.name,
+            health = health,
+            onRepair = {
+                viewModel.dismissVaultHealth()
+                viewModel.checkPieces(vault.id)
+            },
+            onDismiss = { viewModel.dismissVaultHealth() }
+        )
+    }
+
+    migrateTarget?.let { vault ->
+        MigrateStorageDialog(
+            vault = vault,
+            providers = providers,
+            isMigrating = isBusy,
+            errorMessage = dialogError,
+            onMigrate = { kind, pid, k, m ->
+                viewModel.migrateStorage(vault.id, kind, pid, k, m) {
+                    migrateTarget = null
+                }
+            },
+            onDismiss = {
+                viewModel.clearDialogError()
+                migrateTarget = null
             }
         )
     }
@@ -213,6 +297,12 @@ fun VolumesScreen(
                             unlockTarget = vault
                         },
                         onLock = { viewModel.lockVault(vault.id) },
+                        onGenerateRecoveryKit = { viewModel.generateRecoveryKit(vault.id) },
+                        onInspectHealth = { viewModel.inspectVaultHealth(vault) },
+                        onMigrateStorage = {
+                            viewModel.clearDialogError()
+                            migrateTarget = vault
+                        },
                         onCheckPieces = { viewModel.checkPieces(vault.id) },
                         onDelete = { deleteTarget = vault }
                     )
@@ -228,6 +318,9 @@ private fun VaultCard(
     onOpen: () -> Unit,
     onUnlock: () -> Unit,
     onLock: () -> Unit,
+    onGenerateRecoveryKit: () -> Unit,
+    onInspectHealth: () -> Unit,
+    onMigrateStorage: () -> Unit,
     onCheckPieces: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -311,7 +404,31 @@ private fun VaultCard(
                                 onLock()
                             }
                         )
+                        DropdownMenuItem(
+                            text = { Text("Recovery kit") },
+                            leadingIcon = { Icon(Icons.Default.Key, contentDescription = null) },
+                            onClick = {
+                                menuOpen = false
+                                onGenerateRecoveryKit()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Migrate storage") },
+                            leadingIcon = { Icon(Icons.Default.SwapHoriz, contentDescription = null) },
+                            onClick = {
+                                menuOpen = false
+                                onMigrateStorage()
+                            }
+                        )
                     }
+                    DropdownMenuItem(
+                        text = { Text("Vault health") },
+                        leadingIcon = { Icon(Icons.Default.HealthAndSafety, contentDescription = null) },
+                        onClick = {
+                            menuOpen = false
+                            onInspectHealth()
+                        }
+                    )
                     DropdownMenuItem(
                         text = { Text("Check pieces") },
                         leadingIcon = { Icon(Icons.Default.VerifiedUser, contentDescription = null) },

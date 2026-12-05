@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use aether_domain::{File, Folder, Job, ProviderKind, Volume, VolumeId, VolumeKind};
+use aether_domain::{
+    File, Folder, Job, ProviderKind, Volume, VolumeHealthSummary, VolumeId, VolumeKind,
+};
 use iced::Task;
 use secrecy::SecretString;
 use tokio::sync::mpsc;
@@ -91,6 +93,10 @@ pub enum Modal {
         passphrase: String,
         /// Cache key in OS keychain.
         remember_in_keychain: bool,
+        /// Whether recovery-key mode is active instead of passphrase.
+        use_recovery_key: bool,
+        /// Recovery key input (`AETH-XXXX-...`).
+        recovery_key: String,
     },
     /// Create a new folder in the current directory.
     CreateFolder {
@@ -142,6 +148,30 @@ pub enum Modal {
         volume_id: VolumeId,
         /// Display name for confirmation copy.
         volume_name: String,
+    },
+    /// Present a newly minted printable Vault Recovery Kit secret once.
+    RecoveryKitModal {
+        /// Target volume id.
+        volume_id: VolumeId,
+        /// Vault name.
+        volume_name: String,
+        /// Printable `AETH-XXXX-...` secret key.
+        recovery_key: String,
+    },
+    /// Configure storage migration across Single-cloud (`1+0`) and Multi-cloud (`K+M`).
+    MigrateStorageModal {
+        /// Target volume id.
+        volume_id: VolumeId,
+        /// Vault name.
+        volume_name: String,
+        /// Target storage kind.
+        kind: VolumeKind,
+        /// Selected provider id for Single-cloud (`Enterprise`).
+        target_provider_id: Option<i64>,
+        /// Target data shard count (`K`) input.
+        data_shards: String,
+        /// Target parity shard count (`M`) input.
+        parity_shards: String,
     },
 }
 
@@ -236,6 +266,8 @@ pub struct AppState {
     pub revealed_mount_commands: HashSet<VolumeId>,
     /// Whether the 24px bottom performance strip is visible (Settings > Show performance).
     pub show_performance: bool,
+    /// Explicit quit flag so closing while `minimize_to_tray` is active exits cleanly when requested from the tray.
+    pub quitting: bool,
     /// Client-side search filter for Vaults and File Browser.
     pub search_query: String,
     /// Visual card grid (`true`) vs hairline list table (`false`) for file views.
@@ -256,6 +288,12 @@ pub struct AppState {
     pub pairing_qr_svg: Option<Vec<u8>>,
     /// Whether a Desktop peer sync is currently running.
     pub sync_in_progress: bool,
+    /// File row ids currently pinned for offline encrypted access.
+    pub pinned_file_ids: HashSet<i64>,
+    /// Loaded vault redundancy health metrics keyed by `volume_id`.
+    pub vault_health: HashMap<VolumeId, VolumeHealthSummary>,
+    /// Cached flag indicating whether each vault has a stored recovery kit.
+    pub recovery_kit_known: HashMap<VolumeId, bool>,
     appearance_path: Option<PathBuf>,
     last_frame_instant: Option<Instant>,
     next_toast_id: u64,
@@ -485,6 +523,36 @@ pub enum Message {
     RevokePairedDevice(String),
     /// Trigger an immediate peer sync & catalog refresh from Desktop.
     SyncPeers,
+    /// Toggle minimize-to-tray behavior on window close.
+    ToggleMinimizeToTray(bool),
+    /// Window close event intercepted from Iced (`exit_on_close_request(false)`).
+    WindowCloseRequested(iced::window::Id),
+    /// Restore and focus the hidden desktop window.
+    RestoreWindow,
+    /// Exit the desktop application immediately (e.g., tray menu Quit).
+    QuitApp,
+    /// Switch between passphrase and recovery-key unlock modes in the modal.
+    ToggleUnlockRecoveryMode(bool),
+    /// Update the recovery key string inside the unlock modal.
+    UnlockRecoveryKeyChanged(String),
+    /// Toggle persistent offline pinning for `file_id`.
+    ToggleFilePinned(i64, bool),
+    /// Generate (or rotate) a zero-knowledge recovery kit for `volume_id`.
+    GenerateRecoveryKit(VolumeId),
+    /// Save an offline HTML recovery sheet and open it in the browser/print viewer.
+    ExportRecoveryKitHtml(String, String),
+    /// Open the storage topology migration dialog for `volume_id`.
+    OpenMigrateStorageModal(VolumeId),
+    /// Select target vault kind (`Standard` vs `Enterprise`) inside migrate modal.
+    MigrateKindSelected(VolumeKind),
+    /// Select target storage provider inside migrate modal.
+    MigrateProviderSelected(i64),
+    /// Edit target `K` shard count inside migrate modal.
+    MigrateDataShardsChanged(String),
+    /// Edit target `M` parity shard count inside migrate modal.
+    MigrateParityShardsChanged(String),
+    /// Execute storage topology migration for the selected vault.
+    SubmitMigrateStorage,
 }
 
 impl AppState {
@@ -532,6 +600,7 @@ impl AppState {
             details_vault_id: None,
             revealed_mount_commands: HashSet::new(),
             show_performance: false,
+            quitting: false,
             search_query: String::new(),
             grid_view: true,
             open_file_menu: None,
@@ -542,6 +611,9 @@ impl AppState {
             peer_url_input: String::new(),
             pairing_qr_svg: None,
             sync_in_progress: false,
+            pinned_file_ids: HashSet::new(),
+            vault_health: HashMap::new(),
+            recovery_kit_known: HashMap::new(),
             appearance_path,
             last_frame_instant: None,
             next_toast_id: 1,
@@ -744,11 +816,16 @@ impl AppState {
                     .find(|v| v.id == vol_id)
                     .map(|v| v.name.clone())
                     .unwrap_or_else(|| vol_id.to_string());
+                self.send_cmd(UiCommand::CheckVolumeHasRecoveryKit {
+                    volume_id: vol_id.clone(),
+                });
                 self.modal = Modal::UnlockVolume {
                     volume_id: vol_id,
                     volume_name: vol_name,
                     passphrase: String::new(),
                     remember_in_keychain: false,
+                    use_recovery_key: false,
+                    recovery_key: String::new(),
                 };
                 Task::none()
             }
@@ -773,18 +850,38 @@ impl AppState {
                     volume_id,
                     passphrase,
                     remember_in_keychain,
+                    use_recovery_key,
+                    recovery_key,
                     ..
                 } = &self.modal
                 {
-                    if passphrase.is_empty() {
-                        self.push_toast(UiToastLevel::Warning, "Enter your volume passphrase.");
-                        return Task::none();
+                    if *use_recovery_key {
+                        if recovery_key.trim().is_empty() {
+                            self.push_toast(
+                                UiToastLevel::Warning,
+                                "Enter your recovery key (AETH-XXXX-...).",
+                            );
+                            return Task::none();
+                        }
+                        self.send_cmd(UiCommand::RecoverVolumeWithKit {
+                            volume_id: volume_id.clone(),
+                            recovery_key: recovery_key.trim().to_owned(),
+                            remember_in_keychain: *remember_in_keychain,
+                        });
+                    } else {
+                        if passphrase.is_empty() {
+                            self.push_toast(
+                                UiToastLevel::Warning,
+                                "Enter your volume passphrase.",
+                            );
+                            return Task::none();
+                        }
+                        self.send_cmd(UiCommand::UnlockVolume {
+                            volume_id: volume_id.clone(),
+                            passphrase: SecretString::from(passphrase.clone()),
+                            remember_in_keychain: *remember_in_keychain,
+                        });
                     }
-                    self.send_cmd(UiCommand::UnlockVolume {
-                        volume_id: volume_id.clone(),
-                        passphrase: SecretString::from(passphrase.clone()),
-                        remember_in_keychain: *remember_in_keychain,
-                    });
                     self.modal = Modal::None;
                 }
                 Task::none()
@@ -1314,6 +1411,31 @@ impl AppState {
                 }
                 Task::none()
             }
+            Message::ToggleMinimizeToTray(enabled) => {
+                self.appearance.minimize_to_tray = enabled;
+                self.apply_and_save_appearance();
+                Task::none()
+            }
+            Message::WindowCloseRequested(id) => {
+                if self.quitting || !self.appearance.minimize_to_tray {
+                    self.quitting = true;
+                    self.send_cmd(UiCommand::UnmountAllVolumes);
+                    iced::exit()
+                } else {
+                    iced::window::change_mode(id, iced::window::Mode::Hidden)
+                }
+            }
+            Message::RestoreWindow => iced::window::get_latest().and_then(|id| {
+                Task::batch([
+                    iced::window::change_mode(id, iced::window::Mode::Windowed),
+                    iced::window::gain_focus(id),
+                ])
+            }),
+            Message::QuitApp => {
+                self.quitting = true;
+                self.send_cmd(UiCommand::UnmountAllVolumes);
+                iced::exit()
+            }
             Message::PerfFrameTick(now) => {
                 if self.show_performance {
                     if let Some(prev) = self.last_frame_instant {
@@ -1344,6 +1466,9 @@ impl AppState {
             }
             Message::OpenVaultDetails(vol_id) => {
                 self.open_vault_menu = None;
+                self.send_cmd(UiCommand::LoadVolumeHealth {
+                    volume_id: vol_id.clone(),
+                });
                 self.details_vault_id = Some(vol_id);
                 Task::none()
             }
@@ -1470,6 +1595,129 @@ impl AppState {
                 if !self.sync_in_progress {
                     self.sync_in_progress = true;
                     self.send_cmd(UiCommand::SyncPeers);
+                }
+                Task::none()
+            }
+            Message::ToggleUnlockRecoveryMode(flag) => {
+                if let Modal::UnlockVolume {
+                    use_recovery_key, ..
+                } = &mut self.modal
+                {
+                    *use_recovery_key = flag;
+                }
+                Task::none()
+            }
+            Message::UnlockRecoveryKeyChanged(val) => {
+                if let Modal::UnlockVolume { recovery_key, .. } = &mut self.modal {
+                    *recovery_key = val;
+                }
+                Task::none()
+            }
+            Message::ToggleFilePinned(file_id, pinned) => {
+                self.open_file_menu = None;
+                self.send_cmd(UiCommand::SetFilePinned { file_id, pinned });
+                Task::none()
+            }
+            Message::GenerateRecoveryKit(volume_id) => {
+                self.open_vault_menu = None;
+                self.send_cmd(UiCommand::GenerateRecoveryKit { volume_id });
+                Task::none()
+            }
+            Message::ExportRecoveryKitHtml(volume_name, recovery_key) => {
+                match write_printable_recovery_sheet(&volume_name, &recovery_key) {
+                    Ok(path) => {
+                        #[cfg(not(test))]
+                        let _ = open::that(&path);
+                        #[cfg(test)]
+                        let _ = path;
+                        self.push_toast(
+                            UiToastLevel::Success,
+                            "Opened printable recovery sheet",
+                        );
+                    }
+                    Err(e) => self.push_toast(UiToastLevel::Error, e),
+                }
+                Task::none()
+            }
+            Message::OpenMigrateStorageModal(volume_id) => {
+                self.open_vault_menu = None;
+                if let Some(vol) = self.volumes.iter().find(|v| v.id == volume_id) {
+                    let default_pid = vol
+                        .target_provider_id
+                        .or_else(|| self.providers.first().map(|p| p.id));
+                    self.modal = Modal::MigrateStorageModal {
+                        volume_id: vol.id.clone(),
+                        volume_name: vol.name.clone(),
+                        kind: vol.volume_kind,
+                        target_provider_id: default_pid,
+                        data_shards: vol.default_data_shards.max(2).to_string(),
+                        parity_shards: vol.default_parity_shards.max(1).to_string(),
+                    };
+                }
+                Task::none()
+            }
+            Message::MigrateKindSelected(new_kind) => {
+                if let Modal::MigrateStorageModal {
+                    kind,
+                    target_provider_id,
+                    ..
+                } = &mut self.modal
+                {
+                    *kind = new_kind;
+                    if new_kind == VolumeKind::Enterprise && target_provider_id.is_none() {
+                        *target_provider_id = self.providers.first().map(|p| p.id);
+                    }
+                }
+                Task::none()
+            }
+            Message::MigrateProviderSelected(pid) => {
+                if let Modal::MigrateStorageModal {
+                    target_provider_id, ..
+                } = &mut self.modal
+                {
+                    *target_provider_id = Some(pid);
+                }
+                Task::none()
+            }
+            Message::MigrateDataShardsChanged(v) => {
+                if let Modal::MigrateStorageModal { data_shards, .. } = &mut self.modal {
+                    *data_shards = v;
+                }
+                Task::none()
+            }
+            Message::MigrateParityShardsChanged(v) => {
+                if let Modal::MigrateStorageModal { parity_shards, .. } = &mut self.modal {
+                    *parity_shards = v;
+                }
+                Task::none()
+            }
+            Message::SubmitMigrateStorage => {
+                if let Modal::MigrateStorageModal {
+                    volume_id,
+                    kind,
+                    target_provider_id,
+                    data_shards,
+                    parity_shards,
+                    ..
+                } = &self.modal
+                {
+                    if *kind == VolumeKind::Enterprise && target_provider_id.is_none() {
+                        self.push_toast(
+                            UiToastLevel::Warning,
+                            "Select a target provider for Single-cloud migration.",
+                        );
+                        return Task::none();
+                    }
+                    let k = data_shards.trim().parse::<u16>().unwrap_or(10).max(1);
+                    let m = parity_shards.trim().parse::<u16>().unwrap_or(4);
+                    self.send_cmd(UiCommand::MigrateVolumeStorage {
+                        volume_id: volume_id.clone(),
+                        kind: *kind,
+                        target_provider_id: *target_provider_id,
+                        data_shards: k,
+                        parity_shards: m,
+                    });
+                    self.modal = Modal::None;
                 }
                 Task::none()
             }
@@ -1682,6 +1930,41 @@ impl AppState {
                             });
                         }
                     }
+                    UiEvent::RestoreWindow => {
+                        return iced::window::get_latest().and_then(|id| {
+                            Task::batch([
+                                iced::window::change_mode(id, iced::window::Mode::Windowed),
+                                iced::window::gain_focus(id),
+                            ])
+                        });
+                    }
+                    UiEvent::QuitApp => {
+                        self.quitting = true;
+                        self.send_cmd(UiCommand::UnmountAllVolumes);
+                        return iced::exit();
+                    }
+                    UiEvent::PinnedFilesUpdated(ids) => {
+                        self.pinned_file_ids = ids.into_iter().collect();
+                    }
+                    UiEvent::VolumeHealthLoaded { volume_id, summary } => {
+                        self.vault_health.insert(volume_id, summary);
+                    }
+                    UiEvent::RecoveryKitStatus { volume_id, has_kit } => {
+                        self.recovery_kit_known.insert(volume_id, has_kit);
+                    }
+                    UiEvent::RecoveryKitGenerated {
+                        volume_id,
+                        volume_name,
+                        recovery_key,
+                    } => {
+                        self.recovery_kit_known.insert(volume_id.clone(), true);
+                        self.modal = Modal::RecoveryKitModal {
+                            volume_id,
+                            volume_name,
+                            recovery_key,
+                        };
+                    }
+                    UiEvent::StorageMigrationCompleted { .. } => {}
                     UiEvent::Toast { level, message } => {
                         self.push_toast(level, message);
                     }
@@ -1716,6 +1999,8 @@ impl AppState {
                 volume_name: vol_name,
                 passphrase: String::new(),
                 remember_in_keychain: false,
+                use_recovery_key: false,
+                recovery_key: String::new(),
             };
             return;
         }
@@ -1726,6 +2011,50 @@ impl AppState {
             paths,
         });
     }
+}
+
+fn escape_html(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn write_printable_recovery_sheet(
+    volume_name: &str,
+    recovery_key: &str,
+) -> Result<PathBuf, String> {
+    let qr_svg = qrcode::QrCode::new(recovery_key.as_bytes())
+        .map_err(|e| format!("failed to encode recovery QR: {e}"))?
+        .render::<qrcode::render::svg::Color<'_>>()
+        .min_dimensions(220, 220)
+        .dark_color(qrcode::render::svg::Color("#111827"))
+        .light_color(qrcode::render::svg::Color("#ffffff"))
+        .build();
+    let safe_name = escape_html(volume_name);
+    let safe_key = escape_html(recovery_key);
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Aether-OS Recovery Kit — {safe_name}</title>
+<style>
+body{{font-family:system-ui,-apple-system,sans-serif;max-width:680px;margin:40px auto;padding:24px;color:#0f172a;}}
+.card{{border:2px solid #16a34a;border-radius:12px;padding:28px;background:#f8fafc;}}
+.key{{font-family:ui-monospace,Consolas,monospace;font-size:18px;font-weight:700;padding:14px;background:#ffffff;border:1px solid #cbd5e1;border-radius:8px;word-break:break-all;}}
+.qr{{margin:18px 0;display:inline-block;padding:12px;background:#fff;border:1px solid #cbd5e1;border-radius:8px;}}
+@media print{{button{{display:none;}}}}
+</style></head><body><div class="card">
+<h1>Aether-OS Zero-Knowledge Recovery Kit</h1>
+<p><strong>Vault:</strong> {safe_name}</p>
+<p>Keep this printed sheet or offline backup in a secure location. Anyone with this key can unwrap the Volume Master Key.</p>
+<div class="key">{safe_key}</div>
+<div class="qr">{qr_svg}</div>
+<p><button onclick="window.print()">Print Recovery Sheet</button></p>
+</div></body></html>"#
+    );
+    let out_path = std::env::temp_dir().join(format!("aether-recovery-{}.html", Uuid::new_v4()));
+    std::fs::write(&out_path, html).map_err(|e| format!("failed to write recovery sheet: {e}"))?;
+    Ok(out_path)
 }
 
 /// Strip URLs (`http://...` / `https://...`) so raw local endpoints never appear inside toasts.

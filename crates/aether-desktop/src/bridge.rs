@@ -156,6 +156,36 @@ pub async fn run_engine_bridge(
                 }
             }
         });
+        // Background automatic peer sync loop (5s initial sync, then every 120s).
+        let engine_auto = engine.clone();
+        let evt_tx_auto = evt_tx.clone();
+        let ps_auto = ps.clone();
+        let shutdown_auto = shutdown.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = shutdown_auto.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
+            let mut tick = tokio::time::interval(Duration::from_secs(120));
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_auto.cancelled() => break,
+                    _ = tick.tick() => {
+                        if let Ok((peers, vols, files)) = ps_auto.sync_all_remote_peers().await {
+                            if peers > 0 && (vols > 0 || files > 0) {
+                                push_volumes(&engine_auto, &evt_tx_auto).await;
+                                push_providers(&engine_auto, &evt_tx_auto).await;
+                                push_jobs(&engine_auto, &evt_tx_auto).await;
+                                push_peer_state(Some(&ps_auto), &evt_tx_auto).await;
+                                let _ = evt_tx_auto.send(UiEvent::CatalogSynced);
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
 
     // Idle auto-lock watchdog (checks every 30s).
@@ -299,6 +329,9 @@ async fn push_directory(
 ) {
     match engine.list_directory(&volume_id, parent_id).await {
         Ok(listing) => {
+            if let Ok(pins) = engine.list_pinned_file_ids().await {
+                let _ = evt_tx.send(UiEvent::PinnedFilesUpdated(pins));
+            }
             let _ = evt_tx.send(UiEvent::DirectoryLoaded {
                 volume_id,
                 parent_id,
@@ -1012,6 +1045,119 @@ async fn handle_command(
                     });
                 }
                 None => send_ok(evt_tx, "Catalog refreshed"),
+            }
+        }
+        UiCommand::SetFilePinned { file_id, pinned } => {
+            let res = if pinned {
+                engine
+                    .pin_file_offline(file_id, CancellationToken::new())
+                    .await
+            } else {
+                engine.unpin_file_offline(file_id).await
+            };
+            match res {
+                Ok(()) => {
+                    if let Ok(ids) = engine.list_pinned_file_ids().await {
+                        let _ = evt_tx.send(UiEvent::PinnedFilesUpdated(ids));
+                    }
+                    send_ok(
+                        evt_tx,
+                        if pinned {
+                            "File pinned for encrypted offline access"
+                        } else {
+                            "Removed offline pin"
+                        },
+                    );
+                }
+                Err(e) => send_err(evt_tx, e.to_string()),
+            }
+        }
+        UiCommand::LoadVolumeHealth { volume_id } => {
+            match engine.get_volume_health(&volume_id).await {
+                Ok(summary) => {
+                    let _ = evt_tx.send(UiEvent::VolumeHealthLoaded { volume_id, summary });
+                }
+                Err(e) => send_err(evt_tx, e.to_string()),
+            }
+        }
+        UiCommand::CheckVolumeHasRecoveryKit { volume_id } => {
+            if let Ok(has_kit) = engine.has_recovery_kit(&volume_id).await {
+                let _ = evt_tx.send(UiEvent::RecoveryKitStatus { volume_id, has_kit });
+            }
+        }
+        UiCommand::GenerateRecoveryKit { volume_id } => {
+            let vol_name = engine
+                .store()
+                .get_volume(&volume_id)
+                .await
+                .map(|v| v.name)
+                .unwrap_or_else(|_| volume_id.to_string());
+            match engine.generate_volume_recovery_kit(&volume_id).await {
+                Ok(kit) => {
+                    let _ = evt_tx.send(UiEvent::RecoveryKitStatus {
+                        volume_id: volume_id.clone(),
+                        has_kit: true,
+                    });
+                    let _ = evt_tx.send(UiEvent::RecoveryKitGenerated {
+                        volume_id,
+                        volume_name: vol_name,
+                        recovery_key: kit.recovery_key.to_string(),
+                    });
+                }
+                Err(e) => send_err(evt_tx, e.to_string()),
+            }
+        }
+        UiCommand::RecoverVolumeWithKit {
+            volume_id,
+            recovery_key,
+            remember_in_keychain,
+        } => {
+            match engine
+                .recover_volume_with_kit(&volume_id, &recovery_key, remember_in_keychain)
+                .await
+            {
+                Ok(()) => {
+                    send_ok(evt_tx, "Vault unlocked with recovery key");
+                    push_volumes(engine, evt_tx).await;
+                }
+                Err(e) => send_err(evt_tx, e.to_string()),
+            }
+        }
+        UiCommand::MigrateVolumeStorage {
+            volume_id,
+            kind,
+            target_provider_id,
+            data_shards,
+            parity_shards,
+        } => {
+            match engine
+                .migrate_volume_storage(
+                    &volume_id,
+                    kind,
+                    target_provider_id,
+                    data_shards,
+                    parity_shards,
+                    CancellationToken::new(),
+                )
+                .await
+            {
+                Ok(migrated_chunks) => {
+                    let _ = engine.drain_jobs().await;
+                    let _ = evt_tx.send(UiEvent::StorageMigrationCompleted {
+                        volume_id: volume_id.clone(),
+                        migrated_chunks,
+                    });
+                    if let Ok(summary) = engine.get_volume_health(&volume_id).await {
+                        let _ = evt_tx.send(UiEvent::VolumeHealthLoaded { volume_id, summary });
+                    }
+                    push_volumes(engine, evt_tx).await;
+                    push_jobs(engine, evt_tx).await;
+                    send_ok(
+                        evt_tx,
+                        format!("Storage migration complete ({migrated_chunks} chunks updated)"),
+                    );
+                }
+                Err(e) => send_err(evt_tx, e.to_string()),
             }
         }
     }

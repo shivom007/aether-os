@@ -17,9 +17,9 @@ pub use coordinator::{SyncCoordinator, SyncReport};
 pub use error::SyncError;
 pub use peer_protocol::{
     compute_pairing_proof, generate_random_secret_b64url, hash_bearer_token, open_json_bundle,
-    seal_json_bundle, verify_pairing_proof, PairRequest, PairResponseBundle, PairingPayload,
-    PeerClient, PeerHealthResponse, PeerSyncRequest, PeerSyncResponse, SealedPairResponse,
-    SyncedProviderPayload,
+    seal_json_bundle, verify_pairing_proof, DelegatedPairingResponse, PairRequest,
+    PairResponseBundle, PairingPayload, PeerClient, PeerHealthResponse, PeerSyncRequest,
+    PeerSyncResponse, SealedPairResponse, SyncedProviderPayload,
 };
 pub use protocol::{
     AuthTokenResponse, HealthResponse, SyncCheckpoint, SyncDeltaEvent, SyncDeltaResponse,
