@@ -1,24 +1,39 @@
 package com.aetheros.ui.screens
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
 import android.net.Uri
+import android.os.Build
 import android.util.Log
+import android.view.View
+import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn as AndroidxOptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AspectRatio
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -30,6 +45,7 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.navigation.NavController
 import com.aetheros.data.VaultRepository
@@ -38,6 +54,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
 
 @HiltViewModel
 class VideoPlayerViewModel @Inject constructor(
@@ -109,6 +131,7 @@ private fun createVideoExoPlayer(
         }
 }
 
+@AndroidxOptIn(UnstableApi::class)
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun VideoPlayerScreen(
@@ -118,6 +141,8 @@ fun VideoPlayerScreen(
     viewModel: VideoPlayerViewModel = hiltViewModel()
 ) {
     val context = LocalContext.current
+    val view = LocalView.current
+    val activity = remember(context) { context.findActivity() }
     val isLoading by viewModel.isLoading.collectAsState()
     val error by viewModel.error.collectAsState()
     val streamUrl by viewModel.streamUrl.collectAsState()
@@ -125,6 +150,38 @@ fun VideoPlayerScreen(
     var exoPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
     var playerError by remember { mutableStateOf<String?>(null) }
     var retryCounter by remember { mutableStateOf(0) }
+    var isFullscreen by rememberSaveable { mutableStateOf(false) }
+    var fillScreen by rememberSaveable { mutableStateOf(false) }
+    var controllerVisible by remember { mutableStateOf(true) }
+
+    val isAudio = remember(fileName) {
+        val lower = fileName.lowercase()
+        listOf(".mp3", ".wav", ".flac", ".ogg", ".aac", ".m4a", ".opus").any { lower.endsWith(it) }
+    }
+
+    BackHandler(enabled = isFullscreen && !isAudio) {
+        isFullscreen = false
+    }
+
+    LaunchedEffect(isFullscreen, isAudio) {
+        val window = activity?.window ?: return@LaunchedEffect
+        val insetsController = WindowInsetsControllerCompat(window, view)
+        if (isFullscreen && !isAudio) {
+            insetsController.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            insetsController.hide(WindowInsetsCompat.Type.systemBars())
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                window.attributes = window.attributes.apply {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            insetsController.show(WindowInsetsCompat.Type.systemBars())
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
 
     LaunchedEffect(fileId, retryCounter) {
         exoPlayer?.release()
@@ -145,38 +202,54 @@ fun VideoPlayerScreen(
     }
 
     DisposableEffect(Unit) {
+        activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         onDispose {
+            activity?.window?.let { w ->
+                WindowInsetsControllerCompat(w, view).show(WindowInsetsCompat.Type.systemBars())
+                w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             exoPlayer?.release()
             viewModel.closeStream()
         }
     }
 
-    val isAudio = remember(fileName) {
-        val lower = fileName.lowercase()
-        listOf(".mp3", ".wav", ".flac", ".ogg", ".aac", ".m4a", ".opus").any { lower.endsWith(it) }
-    }
-
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        text = fileName,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
+            if (!isFullscreen || isAudio) {
+                TopAppBar(
+                    title = {
+                        Text(
+                            text = fileName,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = { navController.navigateUp() }) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        }
+                    },
+                    actions = {
+                        if (!isAudio) {
+                            IconButton(onClick = { isFullscreen = true }) {
+                                Icon(
+                                    imageVector = Icons.Default.Fullscreen,
+                                    contentDescription = "Fullscreen"
+                                )
+                            }
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = Color.Black,
+                        titleContentColor = Color.White,
+                        navigationIconContentColor = Color.White,
+                        actionIconContentColor = Color.White
                     )
-                },
-                navigationIcon = {
-                    IconButton(onClick = { navController.navigateUp() }) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = Color.Black,
-                    titleContentColor = Color.White,
-                    navigationIconContentColor = Color.White
                 )
-            )
+            }
         },
         containerColor = Color.Black
     ) { padding ->
@@ -184,7 +257,7 @@ fun VideoPlayerScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding)
+                .then(if (isFullscreen && !isAudio) Modifier else Modifier.padding(padding))
                 .background(Color.Black)
         ) {
             if (isLoading) {
@@ -225,15 +298,80 @@ fun VideoPlayerScreen(
                                 PlayerView(ctx).apply {
                                     this.player = player
                                     useController = true
+                                    keepScreenOn = true
+                                    setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
+                                    resizeMode = if (fillScreen) {
+                                        AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                    } else {
+                                        AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                    }
+                                    if (!isAudio) {
+                                        setFullscreenButtonClickListener { _ ->
+                                            isFullscreen = !isFullscreen
+                                        }
+                                    }
+                                    setControllerVisibilityListener(
+                                        PlayerView.ControllerVisibilityListener { visibility ->
+                                            controllerVisible = visibility == View.VISIBLE
+                                        }
+                                    )
                                 }
                             },
-                            update = { view ->
-                                if (view.player !== player) {
-                                    view.player = player
+                            update = { playerView ->
+                                if (playerView.player !== player) {
+                                    playerView.player = player
+                                }
+                                val targetResize = if (fillScreen) {
+                                    AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                } else {
+                                    AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                }
+                                if (playerView.resizeMode != targetResize) {
+                                    playerView.resizeMode = targetResize
                                 }
                             },
                             modifier = Modifier.fillMaxSize()
                         )
+                        if (isFullscreen && !isAudio && controllerVisible) {
+                            Row(
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .fillMaxWidth()
+                                    .background(Color.Black.copy(alpha = 0.55f))
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                IconButton(onClick = { isFullscreen = false }) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                        contentDescription = "Exit fullscreen",
+                                        tint = Color.White
+                                    )
+                                }
+                                Text(
+                                    text = fileName,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
+                                )
+                                IconButton(onClick = { fillScreen = !fillScreen }) {
+                                    Icon(
+                                        imageVector = Icons.Default.AspectRatio,
+                                        contentDescription = if (fillScreen) "Fit screen" else "Fill screen",
+                                        tint = if (fillScreen) Color(0xFF4ADE80) else Color.White
+                                    )
+                                }
+                                IconButton(onClick = { isFullscreen = false }) {
+                                    Icon(
+                                        imageVector = Icons.Default.FullscreenExit,
+                                        contentDescription = "Exit fullscreen",
+                                        tint = Color.White
+                                    )
+                                }
+                            }
+                        }
                         if (isAudio) {
                             Column(
                                 modifier = Modifier

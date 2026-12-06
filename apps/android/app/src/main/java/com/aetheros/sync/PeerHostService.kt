@@ -12,6 +12,7 @@ import com.aetheros.nativebridge.BiometricVaultKeyStore
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -28,6 +29,7 @@ class PeerHostService : Service() {
     lateinit var biometricKeyStore: BiometricVaultKeyStore
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var syncLoopJob: Job? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -36,6 +38,8 @@ class PeerHostService : Service() {
             if (intent?.action == ACTION_STOP) {
                 biometricKeyStore.isPeerHostServiceEnabled = false
             }
+            syncLoopJob?.cancel()
+            syncLoopJob = null
             scope.launch {
                 runCatching { vaultRepository.setMobilePeerServerEnabled(false) }
             }
@@ -58,10 +62,20 @@ class PeerHostService : Service() {
             startForeground(TransferNotifications.NOTIFICATION_PEER_HOST, notif)
         }
 
-        scope.launch {
+        if (syncLoopJob?.isActive == true) {
+            scope.launch {
+                vaultRepository.ensureInitialized()
+                vaultRepository.refreshPeerHostFromTailscale()
+                vaultRepository.setMobilePeerServerEnabled(true)
+            }
+            return START_STICKY
+        }
+
+        syncLoopJob = scope.launch {
             vaultRepository.ensureInitialized()
             vaultRepository.refreshPeerHostFromTailscale()
             vaultRepository.setMobilePeerServerEnabled(true)
+            runCatching { vaultRepository.syncWithDesktop() }
             while (isActive) {
                 delay(120_000L)
                 vaultRepository.refreshPeerHostFromTailscale()
@@ -72,6 +86,8 @@ class PeerHostService : Service() {
     }
 
     override fun onDestroy() {
+        syncLoopJob?.cancel()
+        syncLoopJob = null
         runCatching { vaultRepository.disableMobilePeerServerNow() }
         scope.cancel()
         super.onDestroy()

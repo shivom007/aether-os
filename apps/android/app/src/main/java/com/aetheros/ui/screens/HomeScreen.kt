@@ -46,6 +46,7 @@ fun HomeScreen(
     val providers by viewModel.providers.collectAsState()
     val recentFiles by viewModel.recentFiles.collectAsState()
     val desktopStatus by viewModel.desktopStatus.collectAsState()
+    val pairedPeers by viewModel.pairedPeers.collectAsState()
     val isBusy by viewModel.isBusy.collectAsState()
     val dialogError by viewModel.dialogError.collectAsState()
 
@@ -54,6 +55,8 @@ fun HomeScreen(
     var unlockTarget by remember { mutableStateOf<EngineVolume?>(null) }
 
     val openCount = remember(vaults) { vaults.count { it.unlocked } }
+    val activePeerCount = remember(pairedPeers) { pairedPeers.count { !it.revoked } }
+    val hasPeerSync = desktopStatus.paired || activePeerCount > 0 || providers.any { it.kind == "peer" }
     val statusLabel = when {
         vaults.isEmpty() -> "No vaults"
         openCount == 0 -> "All locked"
@@ -154,7 +157,7 @@ fun HomeScreen(
             )
         }
 
-        if (desktopStatus.paired) {
+        if (hasPeerSync) {
             item {
                 CloudyCard(modifier = Modifier.fillMaxWidth()) {
                     Row(
@@ -165,8 +168,16 @@ fun HomeScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         StatusDot(
-                            color = if (desktopStatus.online) palette.accent else palette.fog,
-                            label = if (desktopStatus.online) "Desktop online (${desktopStatus.latencyMs ?: 0} ms)" else "Desktop offline"
+                            color = if (!desktopStatus.paired || desktopStatus.online) palette.accent else palette.fog,
+                            label = if (desktopStatus.paired) {
+                                if (desktopStatus.online) "Peer online (${desktopStatus.latencyMs ?: 0} ms)" else "Peer offline"
+                            } else {
+                                when {
+                                    activePeerCount == 1 -> "1 paired peer"
+                                    activePeerCount > 1 -> "$activePeerCount paired peers"
+                                    else -> "Peer storage linked"
+                                }
+                            }
                         )
                         TextButton(onClick = { viewModel.syncWithDesktop() }, enabled = !isBusy) {
                             Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp), tint = palette.accentText)
@@ -349,9 +360,16 @@ fun HomeScreen(
                             HomeRecentFileRow(
                                 file = file,
                                 onClick = {
+                                    val lowerName = file.name.lowercase()
+                                    val isImg = file.mimeType.startsWith("image/") ||
+                                        listOf(".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
+                                            .any { lowerName.endsWith(it) }
                                     if (file.mimeType.startsWith("video/") || file.mimeType.startsWith("audio/")) {
                                         val encodedName = android.net.Uri.encode(file.name)
                                         navController.navigate("video/${file.id}/$encodedName")
+                                    } else if (isImg) {
+                                        val fid = file.folderId ?: -1L
+                                        navController.navigate("gallery/${file.volumeId}/${file.id}?folderId=$fid")
                                     } else {
                                         navController.navigate("browser/${file.volumeId}")
                                     }

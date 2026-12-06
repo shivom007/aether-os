@@ -126,7 +126,7 @@ fun SettingsScreen(
         val opts = ScanOptions().apply {
             setCaptureActivity(PortraitCaptureActivity::class.java)
             setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-            setPrompt("Scan the pairing QR in Aether Desktop Settings")
+            setPrompt("Scan the pairing QR in Aether Settings")
             setBeepEnabled(false)
             setOrientationLocked(true)
             setBarcodeImageEnabled(false)
@@ -141,7 +141,7 @@ fun SettingsScreen(
             pairingScannerError = null
             startPortraitQrScan()
         } else {
-            pairingScannerError = "Camera permission is required to scan the Desktop QR code."
+            pairingScannerError = "Camera permission is required to scan the pairing QR code."
         }
     }
 
@@ -178,9 +178,9 @@ fun SettingsScreen(
                             Icon(Icons.Default.Computer, contentDescription = null, tint = palette.accentText)
                         }
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Desktop and Tailscale sync", style = MaterialTheme.typography.titleMedium, color = palette.text)
+                            Text("Peer & Desktop sync (Tailscale)", style = MaterialTheme.typography.titleMedium, color = palette.text)
                             Text(
-                                "Pair with Aether Desktop to transfer cloud links and stream PC local folders over Tailscale.",
+                                "Pair with another phone or Aether Desktop to sync cloud links, vaults, and local folders over Tailscale.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.fog
                             )
@@ -189,13 +189,14 @@ fun SettingsScreen(
 
                     HorizontalDivider(color = palette.divider)
 
+                    val hasPeerSync = desktopStatus.paired || pairedPeers.any { !it.revoked } || providers.any { it.kind == "peer" }
                     if (desktopStatus.paired) {
                         StatusDot(
                             color = if (desktopStatus.online) palette.accent else palette.fog,
                             label = if (desktopStatus.online) {
-                                "Desktop online (${desktopStatus.latencyMs ?: 0} ms)"
+                                "Host online (${desktopStatus.latencyMs ?: 0} ms)"
                             } else {
-                                "Desktop offline (cloud vaults remain accessible)"
+                                "Host offline (cloud vaults remain accessible)"
                             }
                         )
                         desktopStatus.peerUrl?.let { url ->
@@ -238,6 +239,20 @@ fun SettingsScreen(
                             }
                         }
                     } else {
+                        if (hasPeerSync) {
+                            Button(
+                                onClick = { viewModel.syncNow() },
+                                enabled = !syncBusy,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(palette.cornerControl),
+                                colors = ButtonDefaults.buttonColors(containerColor = palette.primaryBtnBg, contentColor = palette.primaryBtnFg)
+                            ) {
+                                Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(if (syncBusy) "Syncing..." else "Sync now")
+                            }
+                        }
+
                         Button(
                             onClick = {
                                 val hasCam = ContextCompat.checkSelfPermission(
@@ -257,7 +272,7 @@ fun SettingsScreen(
                         ) {
                             Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Scan desktop QR code")
+                            Text("Scan Peer / Desktop QR code")
                         }
 
                         OutlinedTextField(

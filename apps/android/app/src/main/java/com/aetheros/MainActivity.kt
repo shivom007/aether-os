@@ -6,6 +6,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
@@ -153,10 +154,12 @@ fun AetherAppShell() {
             }
         }
     ) { innerPadding ->
+        val isFullBleedRoute = currentRoute?.startsWith("video/") == true ||
+            currentRoute?.startsWith("gallery/") == true
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
+                .padding(if (isFullBleedRoute) PaddingValues(0.dp) else innerPadding)
         ) {
             NavHost(navController = navController, startDestination = "home") {
                 composable("home") {

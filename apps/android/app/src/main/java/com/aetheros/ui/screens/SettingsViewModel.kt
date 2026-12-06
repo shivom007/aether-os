@@ -182,7 +182,7 @@ class SettingsViewModel @Inject constructor(
             _syncBusy.value = true
             vaultRepository.unpairDesktop()
             _syncBusy.value = false
-            _syncMessage.value = "Desktop unpaired. Cloud links and vaults kept on this device."
+            _syncMessage.value = "Peer host unpaired. Cloud links and vaults kept on this device."
         }
     }
 

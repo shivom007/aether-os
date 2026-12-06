@@ -89,7 +89,7 @@ class VaultRepository @Inject constructor(
             val localRoot = File(context.filesDir, "local_storage").absolutePath
             val key = keyProvider.getOrCreateWrappingKey()
             val res = AetherEngineJson.parseResult<EngineInfo>(
-                AetherNativeBridge.nativeInit(dbPath, localRoot, key)
+                AetherNativeBridge.nativeInit(dbPath, localRoot, key, AetherEngineJson.defaultDeviceName())
             )
             res.onSuccess {
                 _engineInfo.value = it
@@ -386,7 +386,10 @@ class VaultRepository @Inject constructor(
         val res = AetherEngineJson.parseResult<EngineProvider>(
             AetherNativeBridge.nativeLinkLocalProvider(displayName, rootPath)
         )
-        if (res.isSuccess) reloadAllLocal()
+        if (res.isSuccess) {
+            triggerBackgroundPeerSyncIfOnline()
+            reloadAllLocal()
+        }
         res
     }
 
@@ -686,7 +689,7 @@ class VaultRepository @Inject constructor(
         ensureInitialized()
         publishMobilePeerHost()
         val deviceId = keyProvider.getOrCreateDeviceId()
-        val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+        val deviceName = AetherEngineJson.defaultDeviceName()
         val res = AetherEngineJson.parseResult<PairResult>(
             AetherNativeBridge.nativePairWithDesktop(pairingCode.trim(), deviceId, deviceName)
         )

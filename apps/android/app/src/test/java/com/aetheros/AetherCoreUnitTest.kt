@@ -6,6 +6,7 @@ import com.aetheros.nativebridge.DesktopStatus
 import com.aetheros.nativebridge.EngineProvider
 import com.aetheros.nativebridge.EngineVolume
 import com.aetheros.nativebridge.SafWriteHandle
+import com.aetheros.ui.screens.calculateImageSampleSize
 import com.aetheros.ui.theme.AetherPalette
 import com.aetheros.ui.theme.AppearanceSettings
 import com.aetheros.ui.theme.ThemeMode
@@ -43,7 +44,7 @@ class AetherCoreUnitTest {
             provJson,
             AetherEngineJson.listProvidersType()
         ).getOrThrow()
-        assertEquals("Desktop storage (Tailscale)", provs[0].kindLabel)
+        assertEquals("Peer storage (Tailscale)", provs[0].kindLabel)
         assertEquals("Google Drive", provs[1].kindLabel)
     }
 
@@ -76,5 +77,22 @@ class AetherCoreUnitTest {
         ).getOrThrow()
         assertEquals(7L, safRes.handle)
         assertEquals(4194304L, safRes.chunkSize)
+    }
+
+    @Test
+    fun formatsDeviceNameCleanlyWithoutFallbackWhenPresent() {
+        assertEquals("vivo I2401", AetherEngineJson.formatDeviceName("vivo", "I2401"))
+        assertEquals("Google Pixel 9", AetherEngineJson.formatDeviceName("Google", "Google Pixel 9"))
+        assertEquals("OnePlus CPH2569", AetherEngineJson.formatDeviceName("OnePlus", "CPH2569"))
+        assertEquals("Aether Android", AetherEngineJson.formatDeviceName("", ""))
+        assertEquals("Aether Android", AetherEngineJson.formatDeviceName(null, null))
+    }
+
+    @Test
+    fun calculatesPowerOfTwoImageSampleSizes() {
+        assertEquals(1, calculateImageSampleSize(1000, 800, 2560))
+        assertEquals(2, calculateImageSampleSize(4000, 3000, 2560))
+        assertEquals(4, calculateImageSampleSize(8000, 6000, 2560))
+        assertEquals(1, calculateImageSampleSize(0, 0, 2560))
     }
 }

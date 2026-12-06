@@ -7,6 +7,7 @@ import com.aetheros.nativebridge.DesktopStatus
 import com.aetheros.nativebridge.EngineFile
 import com.aetheros.nativebridge.EngineProvider
 import com.aetheros.nativebridge.EngineVolume
+import com.aetheros.nativebridge.PairedPeer
 import com.aetheros.nativebridge.RecoveryKitResult
 import com.aetheros.nativebridge.VolumeHealth
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -24,6 +25,7 @@ class VolumesViewModel @Inject constructor(
     val providers: StateFlow<List<EngineProvider>> = vaultRepo.providers
     val recentFiles: StateFlow<List<EngineFile>> = vaultRepo.recentFiles
     val desktopStatus: StateFlow<DesktopStatus> = vaultRepo.desktopStatus
+    val pairedPeers: StateFlow<List<PairedPeer>> = vaultRepo.pairedPeers
     val mountedVolumeIds: StateFlow<Set<String>> = vaultRepo.mountedVolumeIds
 
     fun toggleVaultMount(vault: EngineVolume) {

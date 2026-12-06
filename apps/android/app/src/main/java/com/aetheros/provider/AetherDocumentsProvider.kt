@@ -82,7 +82,7 @@ class AetherDocumentsProvider : DocumentsProvider() {
             val localRoot = File(ctx.filesDir, "local_storage").absolutePath
             val key = AndroidKeystoreKeyProvider(ctx).getOrCreateWrappingKey()
             AetherEngineJson.parseResult<EngineInfo>(
-                AetherNativeBridge.nativeInit(dbPath, localRoot, key)
+                AetherNativeBridge.nativeInit(dbPath, localRoot, key, AetherEngineJson.defaultDeviceName())
             ).isSuccess
         }.getOrDefault(false)
     }

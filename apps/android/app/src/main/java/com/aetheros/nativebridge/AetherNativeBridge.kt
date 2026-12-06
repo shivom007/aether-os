@@ -36,7 +36,7 @@ data class EngineProvider(
             "s3" -> "Amazon S3 / MinIO"
             "r2" -> "Cloudflare R2"
             "b2" -> "Backblaze B2"
-            "peer" -> "Desktop storage (Tailscale)"
+            "peer" -> "Peer storage (Tailscale)"
             "local" -> "On-device storage"
             else -> kind
         }
@@ -234,6 +234,22 @@ object AetherEngineJson {
 
     fun listPairedPeersType(): Type =
         envelopeType<List<PairedPeer>>(TypeToken.getParameterized(List::class.java, PairedPeer::class.java).type)
+
+    fun formatDeviceName(manufacturer: String?, model: String?): String {
+        val mfg = manufacturer?.trim().orEmpty()
+        val mdl = model?.trim().orEmpty()
+        val combined = when {
+            mfg.isEmpty() && mdl.isEmpty() -> ""
+            mfg.isEmpty() -> mdl
+            mdl.isEmpty() -> mfg
+            mdl.startsWith(mfg, ignoreCase = true) -> mdl
+            else -> "$mfg $mdl"
+        }
+        return combined.ifEmpty { "Aether Android" }
+    }
+
+    fun defaultDeviceName(): String =
+        formatDeviceName(android.os.Build.MANUFACTURER, android.os.Build.MODEL)
 }
 
 object AetherNativeBridge {
@@ -241,7 +257,12 @@ object AetherNativeBridge {
         System.loadLibrary("aether_jni")
     }
 
-    external fun nativeInit(dbPath: String, defaultLocalRoot: String, wrappingKey: ByteArray): String
+    external fun nativeInit(
+        dbPath: String,
+        defaultLocalRoot: String,
+        wrappingKey: ByteArray,
+        deviceName: String
+    ): String
     external fun nativeListVolumes(): String
     external fun nativeCreateVolume(
         name: String,
