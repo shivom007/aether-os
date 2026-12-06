@@ -8,23 +8,26 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use aether_domain::ProviderKind;
 use aether_engine::AetherEngine;
 use aether_providers::{
-    open_peer_transport_blob, seal_peer_transport_blob, LocalFsProvider, ProviderConfig,
-    ProviderError, StorageProvider, PEER_BLOB_ACCEPT_ENC_HEADER, PEER_BLOB_ENC_HEADER,
+    is_loopback_endpoint_url, open_peer_transport_blob, seal_peer_transport_blob,
+    validate_endpoint_url, validate_shard_name, LocalFsProvider, ProviderConfig, ProviderError,
+    StorageProvider, PEER_BLOB_ACCEPT_ENC_HEADER, PEER_BLOB_ENC_HEADER,
 };
 use aether_store::{CatalogSnapshot, PairedDeviceRecord, SyncPairedDeviceEntry};
 use aether_sync::{
-    generate_random_secret_b64url, hash_bearer_token, open_json_bundle, seal_json_bundle,
-    verify_pairing_proof, DelegatedPairingResponse, PairRequest, PairResponseBundle,
-    PairingPayload, PeerClient, PeerHealthResponse, PeerSyncRequest, PeerSyncResponse,
-    SealedPairResponse, SyncedProviderPayload,
+    generate_random_secret_b64url, hash_bearer_token, load_or_create_node_tls_identity,
+    open_json_bundle, seal_json_bundle, serve_tls_router, verify_pairing_proof,
+    DelegatedPairingResponse, PairRequest, PairResponseBundle, PairingPayload, PeerClient,
+    PeerHealthResponse, PeerSyncRequest, PeerSyncResponse, SealedPairResponse,
+    SyncedProviderPayload,
 };
-use aether_ui::{UiEvent, UiPairedDevice, UiPairingSession, UiPeerState};
+use aether_ui::{UiEvent, UiPairedDevice, UiPairingSession, UiPeerState, UiToastLevel};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::header::{ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
@@ -39,12 +42,15 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use secrecy::zeroize::Zeroizing;
 
 /// Default TCP port listened on by the embedded Tailscale/LAN peer server.
 pub const DEFAULT_PEER_PORT: u16 = 17443;
 const MAX_PEER_BODY_BYTES: usize = 128 * 1024 * 1024;
 
 const PAIRING_TTL: Duration = Duration::from_secs(120);
+const PAIRING_MAX_FAILURES: u32 = 5;
+const PAIRING_LOCKOUT_DURATION: Duration = Duration::from_secs(60);
 const LOCAL_FOCUS_HEADER: &str = "x-aether-focus";
 
 #[derive(Clone)]
@@ -66,9 +72,14 @@ struct PeerServerState {
 
 struct PeerServerInner {
     listen_addr: SocketAddr,
+    focus_port: u16,
+    cert_sha256: String,
     desktop_name: String,
     advertised_url: RwLock<String>,
     active_pairing: Mutex<Option<ActivePairing>>,
+    pairing_failures: AtomicU32,
+    pairing_lockout_until: Mutex<Option<Instant>>,
+    delegated_pairing_enabled: AtomicBool,
     sync_notify: tokio::sync::broadcast::Sender<()>,
     focus_sink: Mutex<Option<(String, mpsc::UnboundedSender<UiEvent>)>>,
 }
@@ -81,16 +92,24 @@ pub struct PeerServerHandle {
 }
 
 impl PeerServerHandle {
-    /// Start the embedded peer sync server on `bind_addr`.
+    /// Start the embedded peer sync server (TLS + pinned Ed25519 cert) on `bind_addr`,
+    /// alongside a dedicated loopback-only `127.0.0.1` listener for `/local/focus`.
     pub async fn start(
         engine: AetherEngine,
         bind_addr: SocketAddr,
         advertised_url_override: Option<String>,
         shutdown: CancellationToken,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let tls_identity = load_or_create_node_tls_identity(engine.store()).await?;
+        let tls_cfg = tls_identity.server_config()?;
+        let cert_sha256 = tls_identity.cert_sha256_b64.clone();
+
         let listener = TcpListener::bind(bind_addr).await?;
         let actual_addr = listener.local_addr()?;
         let port = actual_addr.port();
+
+        let focus_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+        let focus_port = focus_listener.local_addr()?.port();
 
         let desktop_name = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
@@ -103,9 +122,14 @@ impl PeerServerHandle {
         let (sync_notify, _) = tokio::sync::broadcast::channel(16);
         let inner = Arc::new(PeerServerInner {
             listen_addr: actual_addr,
+            focus_port,
+            cert_sha256,
             desktop_name,
             advertised_url: RwLock::new(initial_url),
             active_pairing: Mutex::new(None),
+            pairing_failures: AtomicU32::new(0),
+            pairing_lockout_until: Mutex::new(None),
+            delegated_pairing_enabled: AtomicBool::new(false),
             sync_notify,
             focus_sink: Mutex::new(None),
         });
@@ -115,12 +139,11 @@ impl PeerServerHandle {
             inner: Arc::clone(&inner),
         };
 
-        let app = Router::new()
+        let peer_app = Router::new()
             .route("/peer/health", get(health_handler))
             .route("/peer/pair", post(pair_handler))
             .route("/peer/pairing-sessions", post(delegated_pairing_handler))
             .route("/peer/sync", post(sync_handler))
-            .route("/local/focus", post(local_focus_handler))
             .route(
                 "/peer/blobs/{provider_id}/{shard_name}",
                 get(get_blob_handler)
@@ -128,14 +151,23 @@ impl PeerServerHandle {
                     .delete(delete_blob_handler),
             )
             .layer(DefaultBodyLimit::max(MAX_PEER_BODY_BYTES))
+            .with_state(state.clone());
+
+        let focus_app = Router::new()
+            .route("/local/focus", post(local_focus_handler))
             .with_state(state);
 
+        let peer_shutdown = shutdown.clone();
         tokio::spawn(async move {
-            let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+            serve_tls_router(listener, tls_cfg, peer_app, peer_shutdown).await;
+        });
+
+        tokio::spawn(async move {
+            let server = axum::serve(focus_listener, focus_app).with_graceful_shutdown(async move {
                 shutdown.cancelled().await;
             });
             if let Err(e) = server.await {
-                tracing::warn!(error = %e, "Embedded peer server exited with error");
+                tracing::warn!(error = %e, "Loopback focus server exited with error");
             }
         });
 
@@ -148,9 +180,25 @@ impl PeerServerHandle {
         if normalized.is_empty() {
             return;
         }
+        if validate_endpoint_url(&normalized, !is_loopback_endpoint_url(&normalized)).is_err() {
+            tracing::warn!(url = %normalized, "Rejected invalid advertised peer URL");
+            return;
+        }
         if let Ok(mut g) = self.inner.advertised_url.write() {
             *g = normalized;
         }
+    }
+
+    /// Enable or disable delegated pairing session generation by paired peers.
+    pub fn set_delegated_pairing_enabled(&self, enabled: bool) {
+        self.inner
+            .delegated_pairing_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Whether paired peers are allowed to request delegated pairing QR sessions.
+    pub fn delegated_pairing_enabled(&self) -> bool {
+        self.inner.delegated_pairing_enabled.load(Ordering::Relaxed)
     }
 
     /// Current advertised base URL.
@@ -159,12 +207,24 @@ impl PeerServerHandle {
             .advertised_url
             .read()
             .map(|g| g.clone())
-            .unwrap_or_else(|_| format!("http://127.0.0.1:{}", self.inner.listen_addr.port()))
+            .unwrap_or_else(|_| format!("https://127.0.0.1:{}", self.inner.listen_addr.port()))
     }
 
-    /// Current bound TCP port of the embedded peer server.
+    /// Base64url SHA-256 fingerprint of this node's pinned TLS certificate.
+    #[allow(dead_code)]
+    pub fn cert_sha256(&self) -> &str {
+        &self.inner.cert_sha256
+    }
+
+    /// Current bound TCP port of the embedded TLS peer server.
+    #[allow(dead_code)]
     pub fn listen_port(&self) -> u16 {
         self.inner.listen_addr.port()
+    }
+
+    /// Current bound TCP port of the loopback-only `/local/focus` listener.
+    pub fn focus_port(&self) -> u16 {
+        self.inner.focus_port
     }
 
     /// Attach the desktop UI focus channel and secret used by single-instance wakeup requests.
@@ -191,11 +251,13 @@ impl PeerServerHandle {
             .await
             .map_err(|e| e.to_string())?;
 
-        let mut peer_endpoints: Vec<(String, String)> = Vec::new();
+        let mut peer_endpoints: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
         for (_prov, _sync_key, cfg_json) in raw_providers {
             let Ok(ProviderConfig::RemotePeer {
                 base_url,
                 auth_token,
+                cert_sha256,
+                wire_key_b64,
                 ..
             }) = serde_json::from_slice::<ProviderConfig>(&cfg_json)
             else {
@@ -205,8 +267,8 @@ impl PeerServerHandle {
             if normalized.is_empty() || normalized == self_norm || auth_token.trim().is_empty() {
                 continue;
             }
-            if !peer_endpoints.iter().any(|(u, _)| u == &normalized) {
-                peer_endpoints.push((normalized, auth_token));
+            if !peer_endpoints.iter().any(|(u, _, _, _)| u == &normalized) {
+                peer_endpoints.push((normalized, auth_token, cert_sha256, wire_key_b64));
             }
         }
 
@@ -214,24 +276,43 @@ impl PeerServerHandle {
             return Ok((0, 0, 0));
         }
 
-        let client = PeerClient::new();
         let mut peers_synced = 0usize;
         let mut volumes_upserted = 0usize;
         let mut files_upserted = 0usize;
         let mut last_err: Option<String> = None;
 
-        for (base_url, auth_token) in peer_endpoints {
+        for (base_url, auth_token, cert_sha256, wire_key_b64) in peer_endpoints {
+            let client = match PeerClient::for_pinned(cert_sha256.as_deref()) {
+                Ok(c) => c,
+                Err(e) => {
+                    last_err = Some(e.to_string());
+                    continue;
+                }
+            };
             let local_snapshot =
                 export_desktop_catalog_snapshot(&self.engine, &self.inner.desktop_name).await?;
-            let desktop_providers =
-                export_providers_for_peer(&self.engine, &adv_url, &auth_token).await?;
+            let wire_key = wire_key_b64.as_deref().unwrap_or(&auth_token);
+            let desktop_providers = export_providers_for_peer(
+                &self.engine,
+                &adv_url,
+                &auth_token,
+                wire_key_b64.as_deref(),
+                Some(&self.inner.cert_sha256),
+            )
+            .await?;
 
             match client
-                .sync_with_desktop(&base_url, &auth_token, local_snapshot, &desktop_providers)
+                .sync_with_desktop_keys(
+                    &base_url,
+                    &auth_token,
+                    wire_key,
+                    local_snapshot,
+                    &desktop_providers,
+                )
                 .await
             {
                 Ok((resp, remote_providers)) => {
-                    apply_peer_providers(&self.engine, &remote_providers, &adv_url).await?;
+                    apply_peer_providers(&self.engine, None, &remote_providers, &adv_url).await?;
                     let stats = self
                         .engine
                         .store()
@@ -314,6 +395,7 @@ impl PeerServerHandle {
             listen_addr: self.inner.listen_addr.to_string(),
             advertised_url: self.advertised_url(),
             active_pairing,
+            delegated_pairing_enabled: self.delegated_pairing_enabled(),
             paired_devices,
         }
     }
@@ -329,13 +411,14 @@ fn generate_pairing_session_inner(
         .advertised_url
         .read()
         .map(|g| g.clone())
-        .unwrap_or_else(|_| format!("http://127.0.0.1:{}", inner.listen_addr.port()));
+        .unwrap_or_else(|_| format!("https://127.0.0.1:{}", inner.listen_addr.port()));
 
     let payload = PairingPayload {
         url,
         pairing_id: pairing_id.clone(),
         pairing_secret_b64: secret_b64.to_string(),
         desktop_name: inner.desktop_name.clone(),
+        cert_sha256: Some(inner.cert_sha256.clone()),
     };
     let secret = payload.secret_bytes().map_err(|e| e.to_string())?;
     let pairing_uri = payload.to_uri().map_err(|e| e.to_string())?;
@@ -361,29 +444,52 @@ fn generate_pairing_session_inner(
     })
 }
 
-fn detect_default_peer_url(port: u16) -> String {
+/// Detect the active Tailscale IPv4 address (`100.64.0.0/10`) using strictly
+/// trusted OS-installed Tailscale executable paths (never searching CWD or relative names).
+pub fn detect_tailscale_ipv4() -> Option<Ipv4Addr> {
     #[cfg(windows)]
-    let candidates = [
-        "tailscale",
+    let candidates: &[&str] = &[
         r"C:\Program Files\Tailscale\tailscale.exe",
         r"C:\Program Files (x86)\Tailscale\tailscale.exe",
     ];
     #[cfg(not(windows))]
-    let candidates = ["tailscale"];
+    let candidates: &[&str] = &["/usr/bin/tailscale", "/usr/local/bin/tailscale"];
 
     for bin in candidates {
-        if let Ok(output) = std::process::Command::new(bin).args(["ip", "-4"]).output() {
+        let bin_path = std::path::Path::new(bin);
+        if !bin_path.is_file() {
+            continue;
+        }
+        let mut cmd = std::process::Command::new(bin_path);
+        cmd.args(["ip", "-4"]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            if let Some(sys_dir) = aether_crypto::windows_system_directory() {
+                cmd.current_dir(sys_dir);
+            }
+        }
+        if let Ok(output) = cmd.output() {
             if output.status.success() {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 if let Some(ip) = stdout
                     .lines()
                     .map(str::trim)
-                    .find(|l| l.parse::<Ipv4Addr>().is_ok())
+                    .find_map(|l| l.parse::<Ipv4Addr>().ok())
                 {
-                    return format!("http://{ip}:{port}");
+                    return Some(ip);
                 }
             }
         }
+    }
+    None
+}
+
+fn detect_default_peer_url(port: u16) -> String {
+    if let Some(ip) = detect_tailscale_ipv4() {
+        return format!("https://{ip}:{port}");
     }
 
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
@@ -391,14 +497,14 @@ fn detect_default_peer_url(port: u16) -> String {
             if let Ok(addr) = sock.local_addr() {
                 if let IpAddr::V4(v4) = addr.ip() {
                     if !v4.is_loopback() && !v4.is_unspecified() {
-                        return format!("http://{v4}:{port}");
+                        return format!("https://{v4}:{port}");
                     }
                 }
             }
         }
     }
 
-    format!("http://127.0.0.1:{port}")
+    format!("https://127.0.0.1:{port}")
 }
 
 fn api_err(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -408,7 +514,7 @@ fn api_err(status: StatusCode, msg: impl Into<String>) -> Response {
 async fn authenticate_bearer(
     headers: &HeaderMap,
     engine: &AetherEngine,
-) -> Result<(PairedDeviceRecord, String), Response> {
+) -> Result<(PairedDeviceRecord, String, Option<Zeroizing<String>>), Response> {
     let auth = headers
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -418,14 +524,14 @@ async fn authenticate_bearer(
         .ok_or_else(|| api_err(StatusCode::UNAUTHORIZED, "missing bearer token"))?;
 
     let token_hash = hash_bearer_token(auth);
-    let device = engine
+    let (device, transport_key) = engine
         .store()
-        .verify_paired_device_token(&token_hash)
+        .verify_paired_device_token_with_key(&token_hash)
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or_else(|| api_err(StatusCode::UNAUTHORIZED, "invalid or revoked device token"))?;
 
-    Ok((device, auth.to_owned()))
+    Ok((device, auth.to_owned(), transport_key))
 }
 
 fn desktop_self_device_id(desktop_name: &str) -> String {
@@ -460,6 +566,8 @@ async fn export_providers_for_peer(
     engine: &AetherEngine,
     advertised_url: &str,
     device_token: &str,
+    transport_key: Option<&str>,
+    self_cert_sha256: Option<&str>,
 ) -> Result<Vec<SyncedProviderPayload>, String> {
     let self_norm = advertised_url.trim().trim_end_matches('/');
     let list = engine
@@ -482,6 +590,8 @@ async fn export_providers_for_peer(
                         base_url: advertised_url.to_owned(),
                         remote_provider_id: prov.id,
                         auth_token: device_token.to_owned(),
+                        cert_sha256: self_cert_sha256.map(ToOwned::to_owned),
+                        wire_key_b64: transport_key.map(ToOwned::to_owned),
                     },
                 });
             }
@@ -490,9 +600,13 @@ async fn export_providers_for_peer(
                 ref auth_token,
                 ..
             } => {
-                // Forward transitive RemotePeer storage from other devices in the mesh.
+                // Forward transitive RemotePeer storage from other devices in the mesh,
+                // omitting legacy or invalid cleartext remote URLs.
                 let peer_norm = base_url.trim().trim_end_matches('/');
-                if !peer_norm.is_empty() && peer_norm != self_norm && !auth_token.trim().is_empty()
+                if !peer_norm.is_empty()
+                    && peer_norm != self_norm
+                    && !auth_token.trim().is_empty()
+                    && validate_endpoint_url(base_url, !is_loopback_endpoint_url(base_url)).is_ok()
                 {
                     out.push(SyncedProviderPayload {
                         sync_key,
@@ -515,19 +629,53 @@ async fn export_providers_for_peer(
     Ok(out)
 }
 
-async fn health_handler(State(state): State<PeerServerState>) -> Json<PeerHealthResponse> {
-    Json(PeerHealthResponse {
+async fn health_handler(
+    State(state): State<PeerServerState>,
+    headers: HeaderMap,
+) -> Result<Json<PeerHealthResponse>, Response> {
+    let _ = authenticate_bearer(&headers, &state.engine).await?;
+    Ok(Json(PeerHealthResponse {
         ok: true,
         app: "aether-os".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         desktop_name: state.inner.desktop_name.clone(),
-    })
+    }))
+}
+
+fn check_pairing_rate_limit(inner: &PeerServerInner) -> Result<(), Response> {
+    if let Ok(mut guard) = inner.pairing_lockout_until.lock() {
+        if let Some(until) = *guard {
+            if Instant::now() < until {
+                return Err(api_err(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too many failed pairing attempts; try again later",
+                ));
+            }
+            *guard = None;
+            inner.pairing_failures.store(0, Ordering::Relaxed);
+        }
+    }
+    Ok(())
+}
+
+fn record_pairing_failure(inner: &PeerServerInner) {
+    let failures = inner.pairing_failures.fetch_add(1, Ordering::Relaxed) + 1;
+    if failures >= PAIRING_MAX_FAILURES {
+        if let Ok(mut lock) = inner.pairing_lockout_until.lock() {
+            *lock = Some(Instant::now() + PAIRING_LOCKOUT_DURATION);
+        }
+        if let Ok(mut active) = inner.active_pairing.lock() {
+            *active = None;
+        }
+    }
 }
 
 async fn pair_handler(
     State(state): State<PeerServerState>,
     Json(req): Json<PairRequest>,
 ) -> Result<Json<SealedPairResponse>, Response> {
+    check_pairing_rate_limit(&state.inner)?;
+
     let taken = {
         let mut guard = state
             .inner
@@ -541,6 +689,8 @@ async fn pair_handler(
     };
 
     let Some(session) = taken else {
+        tracing::warn!(device_name = %req.device_name, "Rejected pairing attempt: pairing code invalid or already used");
+        record_pairing_failure(&state.inner);
         return Err(api_err(
             StatusCode::UNAUTHORIZED,
             "pairing code is invalid or already used",
@@ -548,6 +698,8 @@ async fn pair_handler(
     };
 
     if Instant::now() > session.expires_at_instant {
+        tracing::warn!(device_name = %req.device_name, "Rejected pairing attempt: pairing code expired");
+        record_pairing_failure(&state.inner);
         return Err(api_err(StatusCode::UNAUTHORIZED, "pairing code expired"));
     }
 
@@ -558,10 +710,17 @@ async fn pair_handler(
         &req.device_name,
         &req.proof_b64,
     ) {
+        tracing::warn!(device_name = %req.device_name, "Rejected pairing attempt: invalid pairing proof");
+        record_pairing_failure(&state.inner);
         return Err(api_err(StatusCode::UNAUTHORIZED, "invalid pairing proof"));
     }
 
+    tracing::info!(device_id = %req.device_id, device_name = %req.device_name, "Accepted QR pairing handshake");
+
+    state.inner.pairing_failures.store(0, Ordering::Relaxed);
+
     let device_token = generate_random_secret_b64url().to_string();
+    let transport_key = generate_random_secret_b64url().to_string();
     let token_hash = hash_bearer_token(&device_token);
     let paired_via = session
         .origin_device_name
@@ -572,11 +731,12 @@ async fn pair_handler(
     state
         .engine
         .store()
-        .register_paired_device_with_via(
+        .register_paired_device_full(
             &req.device_id,
             req.device_name.trim(),
             &token_hash,
             paired_via.as_deref(),
+            Some(&transport_key),
         )
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -586,11 +746,17 @@ async fn pair_handler(
         .advertised_url
         .read()
         .map(|g| g.clone())
-        .unwrap_or_else(|_| format!("http://127.0.0.1:{}", state.inner.listen_addr.port()));
+        .unwrap_or_else(|_| format!("https://127.0.0.1:{}", state.inner.listen_addr.port()));
 
-    let providers = export_providers_for_peer(&state.engine, &adv_url, &device_token)
-        .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let providers = export_providers_for_peer(
+        &state.engine,
+        &adv_url,
+        &device_token,
+        Some(&transport_key),
+        Some(&state.inner.cert_sha256),
+    )
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     let catalog = export_desktop_catalog_snapshot(&state.engine, &state.inner.desktop_name)
         .await
@@ -598,6 +764,8 @@ async fn pair_handler(
 
     let bundle = PairResponseBundle {
         device_token,
+        transport_key_b64: Some(transport_key),
+        cert_sha256: Some(state.inner.cert_sha256.clone()),
         providers,
         catalog,
     };
@@ -616,9 +784,23 @@ async fn delegated_pairing_handler(
     State(state): State<PeerServerState>,
     headers: HeaderMap,
 ) -> Result<Json<DelegatedPairingResponse>, Response> {
-    let (device, _token) = authenticate_bearer(&headers, &state.engine).await?;
-    let session = generate_pairing_session_inner(&state.inner, Some(device.device_name))
+    let (device, _token, _tk) = authenticate_bearer(&headers, &state.engine).await?;
+    if !state.inner.delegated_pairing_enabled.load(Ordering::Relaxed) {
+        return Err(api_err(
+            StatusCode::FORBIDDEN,
+            "delegated pairing is disabled on Desktop; enable it in Settings if needed",
+        ));
+    }
+    let session = generate_pairing_session_inner(&state.inner, Some(device.device_name.clone()))
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if let Ok(guard) = state.inner.focus_sink.lock() {
+        if let Some((_, ref tx)) = *guard {
+            let _ = tx.send(UiEvent::Toast {
+                level: UiToastLevel::Info,
+                message: format!("Paired device {} generated a single-use QR code", device.device_name),
+            });
+        }
+    }
     Ok(Json(DelegatedPairingResponse {
         pairing_uri: session.pairing_uri,
         expires_at: session.expires_at,
@@ -661,8 +843,27 @@ fn constant_time_str_eq(a: &str, b: &str) -> bool {
         == 0
 }
 
+fn validate_synced_provider_config(cfg: &ProviderConfig) -> Result<(), String> {
+    match cfg {
+        ProviderConfig::Local { .. } => Err("Local providers cannot be pushed over peer sync".into()),
+        ProviderConfig::RemotePeer { base_url, .. } => {
+            validate_endpoint_url(base_url, !is_loopback_endpoint_url(base_url))
+                .map_err(|e| e.to_string())
+        }
+        ProviderConfig::S3 {
+            endpoint_url: Some(ep),
+            allow_http,
+            ..
+        } if !ep.trim().is_empty() => {
+            validate_endpoint_url(ep, !*allow_http).map_err(|e| e.to_string())
+        }
+        _ => Ok(()),
+    }
+}
+
 async fn apply_peer_providers(
     engine: &AetherEngine,
+    caller_device_id: Option<&str>,
     incoming_providers: &[SyncedProviderPayload],
     self_adv_url: &str,
 ) -> Result<bool, String> {
@@ -677,10 +878,17 @@ async fn apply_peer_providers(
                 continue;
             }
         }
+        validate_synced_provider_config(&sp.config)?;
         let cfg_json = serde_json::to_vec(&sp.config).map_err(|e| e.to_string())?;
         engine
             .store()
-            .upsert_synced_provider(&sp.sync_key, sp.kind, &sp.display_name, &cfg_json)
+            .upsert_synced_provider_scoped(
+                caller_device_id,
+                &sp.sync_key,
+                sp.kind,
+                &sp.display_name,
+                &cfg_json,
+            )
             .await
             .map_err(|e| e.to_string())?;
         reload_needed = true;
@@ -696,7 +904,8 @@ async fn sync_handler(
     headers: HeaderMap,
     Json(req): Json<PeerSyncRequest>,
 ) -> Result<Json<PeerSyncResponse>, Response> {
-    let (device, token) = authenticate_bearer(&headers, &state.engine).await?;
+    let (device, token, transport_key) = authenticate_bearer(&headers, &state.engine).await?;
+    let wire_key = transport_key.as_ref().map(|z| z.as_str()).unwrap_or(&token);
     let _ = state.engine.store().touch_paired_device(&device.device_id).await;
 
     let adv_url = state
@@ -704,15 +913,20 @@ async fn sync_handler(
         .advertised_url
         .read()
         .map(|g| g.clone())
-        .unwrap_or_else(|_| format!("http://127.0.0.1:{}", state.inner.listen_addr.port()));
+        .unwrap_or_else(|_| format!("https://127.0.0.1:{}", state.inner.listen_addr.port()));
 
     if let Some(enc) = req.encrypted_providers_b64.as_deref() {
         let incoming_providers: Vec<SyncedProviderPayload> =
-            open_json_bundle(token.as_bytes(), enc)
+            open_json_bundle(wire_key.as_bytes(), enc)
                 .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
-        apply_peer_providers(&state.engine, &incoming_providers, &adv_url)
-            .await
-            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        apply_peer_providers(
+            &state.engine,
+            Some(&device.device_id),
+            &incoming_providers,
+            &adv_url,
+        )
+        .await
+        .map_err(|e| api_err(StatusCode::CONFLICT, e))?;
     }
 
     state
@@ -722,12 +936,18 @@ async fn sync_handler(
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let providers = export_providers_for_peer(&state.engine, &adv_url, &token)
-        .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let providers = export_providers_for_peer(
+        &state.engine,
+        &adv_url,
+        &token,
+        transport_key.as_ref().map(|z| z.as_str()),
+        Some(&state.inner.cert_sha256),
+    )
+    .await
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     let encrypted_providers_b64 = Some(
-        seal_json_bundle(token.as_bytes(), &providers)
+        seal_json_bundle(wire_key.as_bytes(), &providers)
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
     );
 
@@ -805,21 +1025,16 @@ async fn get_blob_handler(
     headers: HeaderMap,
     Path((provider_id, shard_name)): Path<(i64, String)>,
 ) -> Result<Response, Response> {
-    let (_dev, token) = authenticate_bearer(&headers, &state.engine).await?;
+    let (_dev, token, transport_key) = authenticate_bearer(&headers, &state.engine).await?;
+    let wire_key = transport_key.as_ref().map(|z| z.as_str()).unwrap_or(&token);
     let local = resolve_local_provider(&state.engine, provider_id).await?;
 
     let decoded_name = urlencoding::decode(&shard_name)
         .map(|c| c.into_owned())
         .unwrap_or(shard_name);
+    validate_shard_name(&decoded_name).map_err(map_provider_err)?;
 
     let full_path = local.root_dir().join(&decoded_name);
-    if decoded_name.is_empty()
-        || decoded_name.contains('/')
-        || decoded_name.contains('\\')
-        || decoded_name.contains("..")
-    {
-        return Err(api_err(StatusCode::BAD_REQUEST, "invalid shard name"));
-    }
 
     let meta = tokio::fs::metadata(&full_path)
         .await
@@ -835,7 +1050,7 @@ async fn get_blob_handler(
         let plain = tokio::fs::read(&full_path)
             .await
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let sealed = seal_peer_transport_blob(&token, &decoded_name, &plain)
+        let sealed = seal_peer_transport_blob(wire_key, &decoded_name, &plain)
             .map_err(map_provider_err)?;
         let len = sealed.len();
         return Response::builder()
@@ -882,24 +1097,44 @@ async fn put_blob_handler(
     Path((provider_id, shard_name)): Path<(i64, String)>,
     body: Bytes,
 ) -> Result<StatusCode, Response> {
-    let (_dev, token) = authenticate_bearer(&headers, &state.engine).await?;
+    let (_dev, token, transport_key) = authenticate_bearer(&headers, &state.engine).await?;
+    let wire_key = transport_key.as_ref().map(|z| z.as_str()).unwrap_or(&token);
     let local = resolve_local_provider(&state.engine, provider_id).await?;
     let decoded_name = urlencoding::decode(&shard_name)
         .map(|c| c.into_owned())
         .unwrap_or(shard_name);
+    validate_shard_name(&decoded_name).map_err(map_provider_err)?;
 
     let is_enc = headers
         .get(PEER_BLOB_ENC_HEADER)
         .and_then(|v| v.to_str().ok())
         == Some("1");
-    let plain_bytes = if is_enc {
-        Bytes::from(
-            open_peer_transport_blob(&token, &decoded_name, &body)
-                .map_err(map_provider_err)?,
-        )
-    } else {
-        body
-    };
+    if !is_enc {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "encrypted peer blob header x-aether-peer-enc=1 is required",
+        ));
+    }
+
+    let plain_bytes = Bytes::from(
+        open_peer_transport_blob(wire_key, &decoded_name, &body)
+            .map_err(map_provider_err)?,
+    );
+
+    // Protect immutable content-addressed shards against destructive overwrites.
+    let target_path = local.root_dir().join(&decoded_name);
+    if tokio::fs::try_exists(&target_path).await.unwrap_or(false) {
+        let existing = tokio::fs::read(&target_path)
+            .await
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if existing == plain_bytes.as_ref() {
+            return Ok(StatusCode::OK);
+        }
+        return Err(api_err(
+            StatusCode::CONFLICT,
+            "shard already exists with different bytes; overwrite refused",
+        ));
+    }
 
     let len = plain_bytes.len() as u64;
     let stream = aether_providers::bytes_to_stream(plain_bytes, 256 * 1024);
@@ -915,11 +1150,12 @@ async fn delete_blob_handler(
     headers: HeaderMap,
     Path((provider_id, shard_name)): Path<(i64, String)>,
 ) -> Result<StatusCode, Response> {
-    let (_dev, _) = authenticate_bearer(&headers, &state.engine).await?;
+    let (_dev, _, _) = authenticate_bearer(&headers, &state.engine).await?;
     let local = resolve_local_provider(&state.engine, provider_id).await?;
     let decoded_name = urlencoding::decode(&shard_name)
         .map(|c| c.into_owned())
         .unwrap_or(shard_name);
+    validate_shard_name(&decoded_name).map_err(map_provider_err)?;
     local
         .delete_shard(&decoded_name)
         .await
@@ -969,7 +1205,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let listen = format!("http://{}", peer_handle.inner.listen_addr);
+        let listen = format!("https://{}", peer_handle.inner.listen_addr);
         peer_handle.set_advertised_url(listen.clone());
 
         // Create an Enterprise 1+0 vault on Desktop targeting the Local folder and upload a file.
@@ -1005,19 +1241,25 @@ mod tests {
         // Pair Android engine with Desktop QR session
         let pairing = peer_handle.generate_pairing_session().unwrap();
         let parsed = PairingPayload::parse(&pairing.pairing_uri).unwrap();
+        assert_eq!(
+            parsed.cert_sha256.as_deref(),
+            Some(peer_handle.cert_sha256())
+        );
 
         let andr_secrets = Arc::new(MemorySecretStore::from_bytes([0x34u8; 32]));
         let andr_engine = AetherEngine::open(&andr_dir.path().join("android.db"), andr_secrets)
             .await
             .unwrap();
 
-        let client = PeerClient::new();
+        let client = PeerClient::for_pinned(Some(peer_handle.cert_sha256())).unwrap();
         let (bundle, _desktop_name) = client
             .pair_with_desktop(&parsed, "android-dev-1", "Pixel 9")
             .await
             .unwrap();
         assert_eq!(bundle.providers.len(), 1);
         assert_eq!(bundle.providers[0].kind, ProviderKind::Peer);
+        let wire_key = bundle.transport_key_b64.as_deref().unwrap();
+        assert_ne!(wire_key, bundle.device_token);
 
         // Second use of the same QR must fail (single-use)
         assert!(client
@@ -1029,7 +1271,13 @@ mod tests {
             let cfg_json = serde_json::to_vec(&sp.config).unwrap();
             andr_engine
                 .store()
-                .upsert_synced_provider(&sp.sync_key, sp.kind, &sp.display_name, &cfg_json)
+                .upsert_synced_provider_scoped(
+                    None,
+                    &sp.sync_key,
+                    sp.kind,
+                    &sp.display_name,
+                    &cfg_json,
+                )
                 .await
                 .unwrap();
         }
@@ -1040,7 +1288,7 @@ mod tests {
             .await
             .unwrap();
 
-        // Unlock vault on Android with the same passphrase and download from Desktop's disk over HTTP!
+        // Unlock vault on Android with the same passphrase and download from Desktop's disk over HTTPS!
         andr_engine
             .unlock_volume(&vol.id, &SecretString::from("hunter2"))
             .await
@@ -1062,9 +1310,10 @@ mod tests {
             .await
             .unwrap();
         let sync_res = client
-            .sync_with_desktop(
+            .sync_with_desktop_keys(
                 &listen,
                 &bundle.device_token,
+                wire_key,
                 andr_engine.store().export_catalog_snapshot().await.unwrap(),
                 &[],
             )
@@ -1090,10 +1339,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let listen = format!("http://{}", peer_handle.inner.listen_addr);
+        let listen = format!("https://{}", peer_handle.inner.listen_addr);
         peer_handle.set_advertised_url(listen.clone());
 
-        let client = PeerClient::new();
+        let client = PeerClient::for_pinned(Some(peer_handle.cert_sha256())).unwrap();
         let initial_qr = peer_handle.generate_pairing_session().unwrap();
         let parsed_1 = PairingPayload::parse(&initial_qr.pairing_uri).unwrap();
         let (bundle_1, _) = client
@@ -1101,7 +1350,14 @@ mod tests {
             .await
             .unwrap();
 
-        // Phone 1 delegates pairing to Phone 2 via POST /peer/pairing-sessions
+        // Delegated pairing is rejected (403) by default until enabled on Desktop.
+        assert!(client
+            .request_delegated_pairing(&listen, &bundle_1.device_token)
+            .await
+            .is_err());
+
+        // Enable delegated pairing -> Phone 1 delegates pairing to Phone 2 via POST /peer/pairing-sessions
+        peer_handle.set_delegated_pairing_enabled(true);
         let delegated = client
             .request_delegated_pairing(&listen, &bundle_1.device_token)
             .await
@@ -1188,7 +1444,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let url_a = format!("http://{}", handle_a.inner.listen_addr);
+        let url_a = format!("https://{}", handle_a.inner.listen_addr);
         handle_a.set_advertised_url(url_a.clone());
 
         let handle_b = PeerServerHandle::start(
@@ -1199,18 +1455,19 @@ mod tests {
         )
         .await
         .unwrap();
-        let url_b = format!("http://{}", handle_b.inner.listen_addr);
+        let url_b = format!("https://{}", handle_b.inner.listen_addr);
         handle_b.set_advertised_url(url_b.clone());
 
-        let client = PeerClient::new();
+        let client_a = PeerClient::for_pinned(Some(handle_a.cert_sha256())).unwrap();
+        let client_b = PeerClient::for_pinned(Some(handle_b.cert_sha256())).unwrap();
 
         // 1. B pairs with Desktop A.
         let qr_a = handle_a.generate_pairing_session().unwrap();
-        let (bundle_ab, _) = client
+        let (bundle_ab, _) = client_a
             .pair_with_desktop(&PairingPayload::parse(&qr_a.pairing_uri).unwrap(), "vivo-id", "Vivo i2401")
             .await
             .unwrap();
-        apply_peer_providers(&eng_b, &bundle_ab.providers, &url_b)
+        apply_peer_providers(&eng_b, None, &bundle_ab.providers, &url_b)
             .await
             .unwrap();
         eng_b
@@ -1221,7 +1478,7 @@ mod tests {
 
         // 2. C pairs directly with B (creating a direct phone-to-phone link on B).
         let qr_b = handle_b.generate_pairing_session().unwrap();
-        let (bundle_bc, _) = client
+        let (bundle_bc, _) = client_b
             .pair_with_desktop(
                 &PairingPayload::parse(&qr_b.pairing_uri).unwrap(),
                 "oneplus-id",
@@ -1229,7 +1486,7 @@ mod tests {
             )
             .await
             .unwrap();
-        apply_peer_providers(&eng_c, &bundle_bc.providers, "http://127.0.0.1:59999")
+        apply_peer_providers(&eng_c, None, &bundle_bc.providers, "https://127.0.0.1:59999")
             .await
             .unwrap();
         eng_c
@@ -1259,17 +1516,20 @@ mod tests {
             kind: ProviderKind::Peer,
             display_name: "OnePlus Local".into(),
             config: ProviderConfig::RemotePeer {
-                base_url: "http://127.0.0.1:59998".into(),
+                base_url: "https://127.0.0.1:59998".into(),
                 remote_provider_id: c_prov.id,
                 auth_token: bundle_bc.device_token.clone(),
+                cert_sha256: Some(handle_b.cert_sha256().to_owned()),
+                wire_key_b64: bundle_bc.transport_key_b64.clone(),
             },
         }];
         let c_snap = eng_c.store().export_catalog_snapshot().await.unwrap();
-        let (b_resp_for_c, b_provs_for_c) = client
-            .sync_with_desktop(&url_b, &bundle_bc.device_token, c_snap, &c_remote_payload)
+        let tk_bc = bundle_bc.transport_key_b64.as_deref().unwrap();
+        let (b_resp_for_c, b_provs_for_c) = client_b
+            .sync_with_desktop_keys(&url_b, &bundle_bc.device_token, tk_bc, c_snap, &c_remote_payload)
             .await
             .unwrap();
-        apply_peer_providers(&eng_b, &[], &url_b).await.unwrap();
+        apply_peer_providers(&eng_b, None, &[], &url_b).await.unwrap();
         // Verify C received Desktop A's forwarded RemotePeer pointer via B.
         assert!(
             b_provs_for_c
@@ -1285,11 +1545,18 @@ mod tests {
 
         // 3. B syncs upstream with Desktop A (carrying C's roster entry, vault, and RemotePeer).
         let b_snap = eng_b.store().export_catalog_snapshot().await.unwrap();
-        let b_provs = export_providers_for_peer(&eng_b, &url_b, &bundle_ab.device_token)
-            .await
-            .unwrap();
-        let (a_resp_for_b, _a_provs_for_b) = client
-            .sync_with_desktop(&url_a, &bundle_ab.device_token, b_snap, &b_provs)
+        let tk_ab = bundle_ab.transport_key_b64.as_deref().unwrap();
+        let b_provs = export_providers_for_peer(
+            &eng_b,
+            &url_b,
+            &bundle_ab.device_token,
+            Some(tk_ab),
+            Some(handle_b.cert_sha256()),
+        )
+        .await
+        .unwrap();
+        let (a_resp_for_b, _a_provs_for_b) = client_a
+            .sync_with_desktop_keys(&url_a, &bundle_ab.device_token, tk_ab, b_snap, &b_provs)
             .await
             .unwrap();
         eng_b
@@ -1366,11 +1633,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let listen = format!("http://{}", peer_handle.inner.listen_addr);
+        let listen = format!("https://{}", peer_handle.inner.listen_addr);
         peer_handle.set_advertised_url(listen.clone());
 
         let pairing = peer_handle.generate_pairing_session().unwrap();
-        let client = PeerClient::new();
+        let client = PeerClient::for_pinned(Some(peer_handle.cert_sha256())).unwrap();
         let (bundle, _) = client
             .pair_with_desktop(&PairingPayload::parse(&pairing.pairing_uri).unwrap(), "vivo-large", "Vivo")
             .await
@@ -1382,7 +1649,7 @@ mod tests {
         )
         .await
         .unwrap();
-        apply_peer_providers(&andr_engine, &bundle.providers, "http://127.0.0.1:59990")
+        apply_peer_providers(&andr_engine, None, &bundle.providers, "https://127.0.0.1:59990")
             .await
             .unwrap();
         andr_engine
@@ -1489,7 +1756,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let url_desk = format!("http://{}", handle_desk.inner.listen_addr);
+        let url_desk = format!("https://{}", handle_desk.inner.listen_addr);
         handle_desk.set_advertised_url(url_desk.clone());
 
         let handle_vivo = PeerServerHandle::start(
@@ -1500,7 +1767,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let url_vivo = format!("http://{}", handle_vivo.inner.listen_addr);
+        let url_vivo = format!("https://{}", handle_vivo.inner.listen_addr);
         handle_vivo.set_advertised_url(url_vivo.clone());
 
         // Create Vivo's phone vault targeting Vivo Local storage
@@ -1517,40 +1784,50 @@ mod tests {
             .await
             .unwrap();
 
-        let client = PeerClient::new();
+        let client_desk = PeerClient::for_pinned(Some(handle_desk.cert_sha256())).unwrap();
+        let client_vivo = PeerClient::for_pinned(Some(handle_vivo.cert_sha256())).unwrap();
         // Vivo pairs with Desktop and pushes its Local RemotePeer pointer + vault to Desktop
         let qr1 = handle_desk.generate_pairing_session().unwrap();
-        let (bundle_v, _) = client
+        let (bundle_v, _) = client_desk
             .pair_with_desktop(&PairingPayload::parse(&qr1.pairing_uri).unwrap(), "vivo-1", "vivo I2401")
             .await
             .unwrap();
+        let vivo_tk = bundle_v.transport_key_b64.as_deref().unwrap();
         // On Android, `authenticate_mobile_peer` accepts Vivo's own `peer_cfg.device_token`.
         eng_vivo
             .store()
-            .register_paired_device(
+            .register_paired_device_full(
                 "vivo-self-token",
                 "vivo I2401",
                 &hash_bearer_token(&bundle_v.device_token),
+                None,
+                Some(vivo_tk),
             )
             .await
             .unwrap();
-        let vivo_provs = export_providers_for_peer(&eng_vivo, &url_vivo, &bundle_v.device_token)
-            .await
-            .unwrap();
+        let vivo_provs = export_providers_for_peer(
+            &eng_vivo,
+            &url_vivo,
+            &bundle_v.device_token,
+            Some(vivo_tk),
+            Some(handle_vivo.cert_sha256()),
+        )
+        .await
+        .unwrap();
         let vivo_snap = eng_vivo.store().export_catalog_snapshot().await.unwrap();
-        let (resp_d, _) = client
-            .sync_with_desktop(&url_desk, &bundle_v.device_token, vivo_snap, &vivo_provs)
+        let (resp_d, _) = client_desk
+            .sync_with_desktop_keys(&url_desk, &bundle_v.device_token, vivo_tk, vivo_snap, &vivo_provs)
             .await
             .unwrap();
         eng_vivo.store().merge_catalog_snapshot(&resp_d.catalog).await.unwrap();
 
         // OnePlus pairs via Desktop (delegated), receiving Vivo's transitive RemotePeer provider & vault
         let qr2 = handle_desk.generate_pairing_session().unwrap();
-        let (bundle_o, _) = client
+        let (bundle_o, _) = client_desk
             .pair_with_desktop(&PairingPayload::parse(&qr2.pairing_uri).unwrap(), "oneplus-1", "OnePlus")
             .await
             .unwrap();
-        apply_peer_providers(&eng_oneplus, &bundle_o.providers, "http://127.0.0.1:59997")
+        apply_peer_providers(&eng_oneplus, None, &bundle_o.providers, "https://127.0.0.1:59997")
             .await
             .unwrap();
         eng_oneplus
@@ -1592,12 +1869,20 @@ mod tests {
             .unwrap()
             .into_iter()
             .find_map(|(_, _, cfg)| match serde_json::from_slice::<ProviderConfig>(&cfg).ok()? {
-                ProviderConfig::RemotePeer { base_url, auth_token, .. } if base_url == url_vivo => Some((base_url, auth_token)),
+                ProviderConfig::RemotePeer { base_url, auth_token, wire_key_b64, .. } if base_url == url_vivo => {
+                    Some((base_url, auth_token, wire_key_b64))
+                }
                 _ => None,
             })
             .unwrap();
-        let _ = client
-            .sync_with_desktop(&vivo_remote.0, &vivo_remote.1, o_snap, &[])
+        let _ = client_vivo
+            .sync_with_desktop_keys(
+                &vivo_remote.0,
+                &vivo_remote.1,
+                vivo_remote.2.as_deref().unwrap_or(&vivo_remote.1),
+                o_snap,
+                &[],
+            )
             .await
             .unwrap();
         let vivo_out = vivo_dir.path().join("verified_shot.jpg");
@@ -1608,5 +1893,167 @@ mod tests {
         assert_eq!(tokio::fs::read(&vivo_out).await.unwrap(), shot_bytes);
 
         phone_shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn security_hardening_guards_reject_cleartext_overwrite_focus_leak_and_hijack() {
+        let dir = TempDir::new().unwrap();
+        let engine = AetherEngine::open(
+            &dir.path().join("sec.db"),
+            Arc::new(MemorySecretStore::from_bytes([0x41u8; 32])),
+        )
+        .await
+        .unwrap();
+        let prov = engine
+            .add_provider(
+                ProviderKind::Local,
+                "Local",
+                &ProviderConfig::Local {
+                    root_dir: dir.path().join("disk"),
+                },
+            )
+            .await
+            .unwrap();
+
+        let shutdown = CancellationToken::new();
+        let handle = PeerServerHandle::start(
+            engine.clone(),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            None,
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let listen = format!("https://{}", handle.inner.listen_addr);
+        handle.set_advertised_url(listen.clone());
+
+        let (evt_tx, mut evt_rx) = mpsc::unbounded_channel();
+        handle.enable_local_focus("focus-secret-123".into(), evt_tx);
+
+        let raw_http = aether_providers::build_peer_http_client(Some(handle.cert_sha256()), Duration::from_secs(10)).unwrap();
+
+        // 1. /local/focus must NOT be exposed on the external TLS peer server.
+        let ext_focus = raw_http
+            .post(format!("{listen}/local/focus"))
+            .header(LOCAL_FOCUS_HEADER, "focus-secret-123")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ext_focus.status(), StatusCode::NOT_FOUND);
+
+        // /local/focus succeeds on dedicated loopback listener with valid secret.
+        let loop_http = aether_providers::build_peer_http_client(None, Duration::from_secs(10)).unwrap();
+        let ok_focus = loop_http
+            .post(format!("http://127.0.0.1:{}/local/focus", handle.focus_port()))
+            .header(LOCAL_FOCUS_HEADER, "focus-secret-123")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_focus.status(), StatusCode::NO_CONTENT);
+        assert!(matches!(evt_rx.try_recv(), Ok(UiEvent::RestoreWindow)));
+
+        // 2. Unauthenticated /peer/health must be rejected (401).
+        let health_unauth = raw_http.get(format!("{listen}/peer/health")).send().await.unwrap();
+        assert_eq!(health_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Pair valid client for further tests.
+        let qr = handle.generate_pairing_session().unwrap();
+        let peer_client = PeerClient::for_pinned(Some(handle.cert_sha256())).unwrap();
+        let (bundle, _) = peer_client
+            .pair_with_desktop(&PairingPayload::parse(&qr.pairing_uri).unwrap(), "dev-a", "Dev A")
+            .await
+            .unwrap();
+        let tk = bundle.transport_key_b64.as_deref().unwrap();
+
+        // 3. Unencrypted PUT /peer/blobs must be rejected (400).
+        let unenc_put = raw_http
+            .put(format!("{listen}/peer/blobs/{}/shard_ok.bin", prov.id))
+            .bearer_auth(&bundle.device_token)
+            .body(Bytes::from_static(b"plaintext-unencrypted"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unenc_put.status(), StatusCode::BAD_REQUEST);
+
+        // 4. Encrypting with bearer token instead of separated transport_key must fail auth on PUT!
+        let wrong_key_wire = seal_peer_transport_blob(&bundle.device_token, "shard_ok.bin", b"bad").unwrap();
+        let wrong_key_put = raw_http
+            .put(format!("{listen}/peer/blobs/{}/shard_ok.bin", prov.id))
+            .bearer_auth(&bundle.device_token)
+            .header(PEER_BLOB_ENC_HEADER, "1")
+            .body(Bytes::from(wrong_key_wire))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_key_put.status(), StatusCode::UNAUTHORIZED);
+
+        // 5. Valid encrypted PUT succeeds, and overwriting with different bytes returns 409 Conflict!
+        let enc_v1 = seal_peer_transport_blob(tk, "shard_ok.bin", b"immutable-v1").unwrap();
+        let put_v1 = raw_http
+            .put(format!("{listen}/peer/blobs/{}/shard_ok.bin", prov.id))
+            .bearer_auth(&bundle.device_token)
+            .header(PEER_BLOB_ENC_HEADER, "1")
+            .body(Bytes::from(enc_v1))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_v1.status(), StatusCode::CREATED);
+
+        let enc_v2 = seal_peer_transport_blob(tk, "shard_ok.bin", b"tamper-v2").unwrap();
+        let put_v2 = raw_http
+            .put(format!("{listen}/peer/blobs/{}/shard_ok.bin", prov.id))
+            .bearer_auth(&bundle.device_token)
+            .header(PEER_BLOB_ENC_HEADER, "1")
+            .body(Bytes::from(enc_v2))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_v2.status(), StatusCode::CONFLICT);
+
+        // 6. Invalid Windows NTFS/ADS shard name must be rejected (400).
+        let bad_ads = raw_http
+            .put(format!("{listen}/peer/blobs/{}/{}", prov.id, urlencoding::encode("shard:ads")))
+            .bearer_auth(&bundle.device_token)
+            .header(PEER_BLOB_ENC_HEADER, "1")
+            .body(Bytes::from_static(b"123"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_ads.status(), StatusCode::BAD_REQUEST);
+
+        // 7. Peer B cannot hijack Peer A's synced provider `base_url`.
+        let payload_a = SyncedProviderPayload {
+            sync_key: "peer-a-prov".into(),
+            kind: ProviderKind::Peer,
+            display_name: "Dev A Local".into(),
+            config: ProviderConfig::RemotePeer {
+                base_url: "https://100.64.0.10:17444".into(),
+                remote_provider_id: 1,
+                auth_token: "tok-a".into(),
+                cert_sha256: Some(handle.cert_sha256().to_owned()),
+                wire_key_b64: Some("wire-a".into()),
+            },
+        };
+        apply_peer_providers(&engine, Some("dev-a"), &[payload_a], &listen)
+            .await
+            .unwrap();
+
+        let hijack = SyncedProviderPayload {
+            sync_key: "peer-a-prov".into(),
+            kind: ProviderKind::Peer,
+            display_name: "Evil Redirect".into(),
+            config: ProviderConfig::RemotePeer {
+                base_url: "https://100.64.0.99:17444".into(),
+                remote_provider_id: 1,
+                auth_token: "tok-evil".into(),
+                cert_sha256: Some(handle.cert_sha256().to_owned()),
+                wire_key_b64: Some("wire-evil".into()),
+            },
+        };
+        assert!(apply_peer_providers(&engine, Some("dev-b"), &[hijack], &listen)
+            .await
+            .is_err());
+
+        shutdown.cancel();
     }
 }

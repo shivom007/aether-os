@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+aether-crypto.workspace = true
 aether-domain.workspace = true
 aether-engine.workspace = true
 aether-media.workspace = true

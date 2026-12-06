@@ -1,9 +1,11 @@
 package com.aetheros
 
 import com.aetheros.nativebridge.AetherEngineJson
+import com.aetheros.nativebridge.BiometricVaultKeyStore
 import com.aetheros.nativebridge.DesktopStatus
 import com.aetheros.nativebridge.EngineProvider
 import com.aetheros.nativebridge.EngineVolume
+import com.aetheros.nativebridge.SafWriteHandle
 import com.aetheros.ui.theme.AetherPalette
 import com.aetheros.ui.theme.AppearanceSettings
 import com.aetheros.ui.theme.ThemeMode
@@ -58,5 +60,21 @@ class AetherCoreUnitTest {
         val dark = AetherPalette.from(AppearanceSettings(theme = ThemeMode.BasaltDark))
         assertFalse(light.isDark)
         assertTrue(dark.isDark)
+    }
+
+    @Test
+    fun securityHardeningDefaultsAndKeystoreSpecsHold() {
+        assertFalse(BiometricVaultKeyStore.DEFAULT_PEER_HOST_ENABLED)
+        assertEquals("aether_peer_prefs", BiometricVaultKeyStore.PEER_PREFS_NAME)
+        assertEquals("RSA/ECB/OAEPWithSHA-256AndMGF1Padding", BiometricVaultKeyStore.RSA_OAEP_TRANSFORMATION)
+        assertEquals("SHA-256", BiometricVaultKeyStore.buildOaepSpec().digestAlgorithm)
+        assertTrue(BiometricVaultKeyStore.isLegacyUnauthenticatedKeyName("vmk_vol-123"))
+        assertFalse(BiometricVaultKeyStore.isLegacyUnauthenticatedKeyName("vmk_v2_vol-123"))
+
+        val safRes = AetherEngineJson.parseResult<SafWriteHandle>(
+            """{"ok":true,"data":{"handle":7,"chunk_size":4194304}}"""
+        ).getOrThrow()
+        assertEquals(7L, safRes.handle)
+        assertEquals(4194304L, safRes.chunkSize)
     }
 }

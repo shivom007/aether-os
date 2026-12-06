@@ -321,7 +321,7 @@ fun CreateVaultDialog(
                 if (kind == "single_cloud" && providers.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text("Storage provider", style = MaterialTheme.typography.labelMedium, color = palette.fog)
-                        providers.take(4).forEach { prov ->
+                        providers.forEach { prov ->
                             val picked = prov.id == selectedProviderId
                             Surface(
                                 onClick = { selectedProviderId = prov.id },

@@ -232,8 +232,24 @@ pub enum UiCommand {
     RefreshPeerStatus,
     /// Update the advertised Tailscale or LAN URL shown in pairing QR codes.
     UpdatePeerUrl {
-        /// Base URL (e.g. `http://100.x.y.z:17443`).
+        /// Base URL (e.g. `https://100.x.y.z:17443`).
         url: String,
+    },
+    /// Enable or disable delegated pairing session generation from paired mobile devices.
+    SetDelegatedPairingEnabled {
+        /// Whether paired peers may request new Desktop QR pairing sessions remotely.
+        enabled: bool,
+    },
+    /// Copy sensitive text (recovery key, pairing code, drive endpoint) to the OS clipboard
+    /// with cloud-sync exclusion hints and automatic expiry clearing.
+    CopySecretToClipboard {
+        /// Sensitive string to copy.
+        value: String,
+    },
+    /// Toggle OS screen-capture / screenshot exclusion on the active Desktop window (Windows).
+    SetWindowCaptureProtected {
+        /// When `true`, exclude Desktop window from capture while sensitive modals are open.
+        protected: bool,
     },
     /// Generate a fresh single-use 2-minute pairing code for Android.
     GeneratePairingCode,
@@ -325,6 +341,8 @@ pub struct UiPeerState {
     pub advertised_url: String,
     /// Active single-use pairing code, if generated and still valid.
     pub active_pairing: Option<UiPairingSession>,
+    /// Whether paired mobile devices are allowed to mint delegated pairing QR sessions.
+    pub delegated_pairing_enabled: bool,
     /// Known paired mobile devices.
     pub paired_devices: Vec<UiPairedDevice>,
 }

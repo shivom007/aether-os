@@ -32,8 +32,13 @@ class PeerHostService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            biometricKeyStore.isPeerHostServiceEnabled = false
+        if (intent?.action == ACTION_STOP || !biometricKeyStore.isPeerHostServiceEnabled) {
+            if (intent?.action == ACTION_STOP) {
+                biometricKeyStore.isPeerHostServiceEnabled = false
+            }
+            scope.launch {
+                runCatching { vaultRepository.setMobilePeerServerEnabled(false) }
+            }
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
@@ -41,7 +46,7 @@ class PeerHostService : Service() {
 
         val notif = TransferNotifications.buildPeerHostNotification(
             this,
-            "Keeping phone-local vaults reachable over Tailscale (:17444)"
+            "Encrypted TLS Tailscale peer server active (:17444)"
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
@@ -56,6 +61,7 @@ class PeerHostService : Service() {
         scope.launch {
             vaultRepository.ensureInitialized()
             vaultRepository.refreshPeerHostFromTailscale()
+            vaultRepository.setMobilePeerServerEnabled(true)
             while (isActive) {
                 delay(120_000L)
                 vaultRepository.refreshPeerHostFromTailscale()
@@ -66,6 +72,7 @@ class PeerHostService : Service() {
     }
 
     override fun onDestroy() {
+        runCatching { vaultRepository.disableMobilePeerServerNow() }
         scope.cancel()
         super.onDestroy()
     }

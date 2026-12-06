@@ -1,6 +1,6 @@
 //! Encrypted provider credential storage & health metadata repository.
 
-use aether_domain::{ProviderKind, UserProvider};
+use aether_domain::{ProviderKind, UserProvider, VolumeId};
 use sqlx::Row;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -145,11 +145,76 @@ impl AetherStore {
         Ok(())
     }
 
-    /// Delete a linked provider.
-    pub async fn delete_provider(&self, id: i64) -> Result<(), StoreError> {
+    /// Unlink a provider cleanly inside a transaction:
+    /// - Removes any corresponding vaults (`volumes.target_provider_id == id`) and their local
+    ///   catalog entries (`files`, `folders`, `file_versions`, `chunks`, `shards`, `recovery_kits`,
+    ///   `offline_pins`) **without** emitting `sync_tombstones` or deleting remote blobs.
+    /// - Removes any remaining `shards` / `shard_backups` rows referencing `provider_id = id`
+    ///   (preserving multi-cloud `Standard` vaults whose `target_provider_id` is `NULL`).
+    /// - Deletes the `user_providers` row and returns the removed `VolumeId`s.
+    pub async fn delete_provider(&self, id: i64) -> Result<Vec<VolumeId>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let exists: Option<i64> = sqlx::query_scalar("SELECT id FROM user_providers WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if exists.is_none() {
+            return Err(StoreError::NotFound {
+                entity: "provider",
+                id: id.to_string(),
+            });
+        }
+
+        let vol_rows: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM volumes WHERE target_provider_id = ?")
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await?;
+        let mut removed_volumes = Vec::with_capacity(vol_rows.len());
+        for vid_str in vol_rows {
+            let vid: VolumeId = vid_str
+                .parse()
+                .map_err(|e| StoreError::CorruptData(format!("invalid volume id {vid_str:?}: {e}")))?;
+            // Cascade file_versions -> chunks -> shards -> shard_backups and offline_pins cleanly.
+            sqlx::query("DELETE FROM files WHERE volume_id = ?")
+                .bind(vid.as_str())
+                .execute(&mut *tx)
+                .await?;
+            // Break self-referential folder hierarchy before deleting folders of the volume.
+            sqlx::query("UPDATE folders SET parent_id = NULL WHERE volume_id = ?")
+                .bind(vid.as_str())
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM folders WHERE volume_id = ?")
+                .bind(vid.as_str())
+                .execute(&mut *tx)
+                .await?;
+            // Delete local volume row without writing a sync tombstone so remote storage & re-sync stay intact.
+            sqlx::query("DELETE FROM volumes WHERE id = ?")
+                .bind(vid.as_str())
+                .execute(&mut *tx)
+                .await?;
+            removed_volumes.push(vid);
+        }
+
+        sqlx::query(
+            "DELETE FROM shard_backups
+             WHERE provider_id = ?
+                OR shard_id IN (SELECT id FROM shards WHERE provider_id = ?)",
+        )
+        .bind(id)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query("DELETE FROM shards WHERE provider_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+
         let res = sqlx::query("DELETE FROM user_providers WHERE id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         if res.rows_affected() == 0 {
             return Err(StoreError::NotFound {
@@ -157,6 +222,7 @@ impl AetherStore {
                 id: id.to_string(),
             });
         }
-        Ok(())
+        tx.commit().await?;
+        Ok(removed_volumes)
     }
 }

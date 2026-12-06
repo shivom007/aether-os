@@ -2,12 +2,14 @@
 //! [`AetherVfs`] volume as a mountable native OS drive (`127.0.0.1:<port>/<token>/`).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{SecondsFormat, Utc};
 use rand::{rngs::OsRng, RngCore};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::OwnedReadHalf;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -18,6 +20,10 @@ use crate::VfsError;
 const READ_FRAME_BYTES: usize = 256 * 1024;
 const MAX_PUT_BYTES: usize = 256 * 1024 * 1024;
 const MAX_XML_BODY_BYTES: usize = 1024 * 1024;
+const MAX_WEBDAV_CONNS: usize = 64;
+const MAX_HEADER_LINE_BYTES: usize = 8192;
+const MAX_HEADERS: usize = 64;
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Running localhost WebDAV server handle for a mounted volume.
 pub struct LocalWebDavServer {
@@ -41,6 +47,8 @@ impl LocalWebDavServer {
         let cancel = CancellationToken::new();
         let cancel_bg = cancel.clone();
         let vfs_bg = Arc::clone(&vfs);
+        let bound_port = addr.port();
+        let sem = Arc::new(Semaphore::new(MAX_WEBDAV_CONNS));
 
         tokio::spawn(async move {
             loop {
@@ -51,11 +59,16 @@ impl LocalWebDavServer {
                         let Ok((socket, _)) = accepted else {
                             break;
                         };
+                        let Ok(permit) = sem.clone().try_acquire_owned() else {
+                            drop(socket);
+                            continue;
+                        };
                         let vfs_c = Arc::clone(&vfs_bg);
                         let pfx_c = prefix.clone();
                         let tok = cancel_bg.clone();
                         tokio::spawn(async move {
-                            let _ = handle_connection(socket, &pfx_c, vfs_c, tok).await;
+                            let _permit = permit;
+                            let _ = handle_connection(socket, bound_port, &pfx_c, vfs_c, tok).await;
                         });
                     }
                 }
@@ -100,8 +113,83 @@ fn is_discovery_root_path(path_only: &str) -> bool {
         || path_only.eq_ignore_ascii_case("/DavWWWRoot/")
 }
 
+fn is_loopback_webdav_host(raw: &str, expected_port: u16) -> bool {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("[::1]") {
+        return rest.is_empty()
+            || rest
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                == Some(expected_port);
+    }
+    let (host, port_opt) = if let Some((h, p)) = trimmed.rsplit_once(':') {
+        match p.parse::<u16>() {
+            Ok(port) => (h, Some(port)),
+            Err(_) => return false,
+        }
+    } else if let Some((h, p)) = trimmed.rsplit_once('@') {
+        // Windows WebClient UNC Host format: `127.0.0.1@54321`
+        match p.parse::<u16>() {
+            Ok(port) => (h, Some(port)),
+            Err(_) => return false,
+        }
+    } else {
+        (trimmed, None)
+    };
+    if let Some(port) = port_opt {
+        if port != expected_port {
+            return false;
+        }
+    }
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+}
+
+async fn read_bounded_line(
+    reader: &mut BufReader<OwnedReadHalf>,
+) -> Result<Option<String>, std::io::Error> {
+    let mut buf = Vec::with_capacity(256);
+    loop {
+        let chunk = match tokio::time::timeout(IO_TIMEOUT, reader.fill_buf()).await {
+            Ok(res) => res?,
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "WebDAV read timeout",
+                ))
+            }
+        };
+        if chunk.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            if buf.len() + pos + 1 > MAX_HEADER_LINE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "header line too large",
+                ));
+            }
+            buf.extend_from_slice(&chunk[..=pos]);
+            reader.consume(pos + 1);
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        if buf.len() + chunk.len() > MAX_HEADER_LINE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "header line too large",
+            ));
+        }
+        let n = chunk.len();
+        buf.extend_from_slice(chunk);
+        reader.consume(n);
+    }
+}
+
 async fn handle_connection(
     socket: TcpStream,
+    bound_port: u16,
     prefix: &str,
     vfs: Arc<AetherVfs>,
     cancel: CancellationToken,
@@ -111,17 +199,29 @@ async fn handle_connection(
     let mut reader = BufReader::new(read_half);
 
     while !cancel.is_cancelled() {
-        let mut request_line = String::new();
-        let first_len = reader.read_line(&mut request_line).await?;
-        if first_len == 0 {
-            return Ok(());
-        }
-        // Tolerate stray CRLF before next keep-alive request
-        while request_line.trim().is_empty() {
-            request_line.clear();
-            if reader.read_line(&mut request_line).await? == 0 {
+        let mut request_line = match read_bounded_line(&mut reader).await {
+            Ok(Some(l)) => l,
+            Ok(None) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                write_simple(
+                    &mut write_half,
+                    "431 Request Header Fields Too Large",
+                    b"header too large",
+                    "close",
+                )
+                .await?;
+                let _ = write_half.flush().await;
                 return Ok(());
             }
+            Err(e) => return Err(e.into()),
+        };
+        // Tolerate stray CRLF before next keep-alive request
+        while request_line.trim().is_empty() {
+            request_line = match read_bounded_line(&mut reader).await {
+                Ok(Some(l)) => l,
+                Ok(None) => return Ok(()),
+                Err(e) => return Err(e.into()),
+            };
         }
 
         let mut parts = request_line.split_whitespace();
@@ -135,22 +235,52 @@ async fn handle_connection(
         let mut expect_continue = false;
         let mut depth_one = true; // RFC 4918 default Depth for PROPFIND is infinity unless 0
         let mut range_header: Option<String> = None;
+        let mut host_header: Option<String> = None;
+        let mut header_count = 0usize;
         let mut wants_close = version.eq_ignore_ascii_case("HTTP/1.0");
 
         loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line).await? == 0 {
-                wants_close = true;
-                break;
-            }
+            let line = match read_bounded_line(&mut reader).await {
+                Ok(Some(l)) => l,
+                Ok(None) => {
+                    wants_close = true;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    write_simple(
+                        &mut write_half,
+                        "431 Request Header Fields Too Large",
+                        b"header too large",
+                        "close",
+                    )
+                    .await?;
+                    let _ = write_half.flush().await;
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 break;
             }
+            header_count += 1;
+            if header_count > MAX_HEADERS {
+                write_simple(
+                    &mut write_half,
+                    "431 Request Header Fields Too Large",
+                    b"too many headers",
+                    "close",
+                )
+                .await?;
+                let _ = write_half.flush().await;
+                return Ok(());
+            }
             if let Some((name, val)) = trimmed.split_once(':') {
                 let k = name.trim();
                 let v = val.trim();
-                if k.eq_ignore_ascii_case("content-length") {
+                if k.eq_ignore_ascii_case("host") {
+                    host_header = Some(v.to_owned());
+                } else if k.eq_ignore_ascii_case("content-length") {
                     content_length = v.parse::<usize>().unwrap_or(0);
                 } else if k.eq_ignore_ascii_case("transfer-encoding") {
                     if v.to_ascii_lowercase().contains("chunked") {
@@ -172,6 +302,18 @@ async fn handle_connection(
                     }
                 }
             }
+        }
+
+        if let Some(ref host) = host_header {
+            if !is_loopback_webdav_host(host, bound_port) {
+                write_simple(&mut write_half, "403 Forbidden", b"forbidden host", "close").await?;
+                let _ = write_half.flush().await;
+                break;
+            }
+        } else if version.eq_ignore_ascii_case("HTTP/1.1") {
+            write_simple(&mut write_half, "400 Bad Request", b"missing host", "close").await?;
+            let _ = write_half.flush().await;
+            break;
         }
 
         let conn_hdr = if wants_close { "close" } else { "keep-alive" };
@@ -474,18 +616,19 @@ async fn read_request_body(
     if is_chunked {
         let mut out = Vec::new();
         loop {
-            let mut size_line = String::new();
-            if reader.read_line(&mut size_line).await? == 0 {
+            let Some(size_line) = read_bounded_line(reader).await? else {
                 break;
-            }
+            };
             let hex_part = size_line.split(';').next().unwrap_or("").trim();
             let chunk_size = usize::from_str_radix(hex_part, 16)
                 .map_err(|e| VfsError::Mount(format!("invalid chunk size: {e}")))?;
             if chunk_size == 0 {
                 // Consume trailing headers until empty line
-                loop {
-                    let mut trailer = String::new();
-                    if reader.read_line(&mut trailer).await? == 0 || trailer.trim().is_empty() {
+                for _ in 0..MAX_HEADERS {
+                    let Some(trailer) = read_bounded_line(reader).await? else {
+                        break;
+                    };
+                    if trailer.trim().is_empty() {
                         break;
                     }
                 }
@@ -496,10 +639,10 @@ async fn read_request_body(
             }
             let start = out.len();
             out.resize(start + chunk_size, 0);
-            reader.read_exact(&mut out[start..]).await?;
+            read_exact_timed(reader, &mut out[start..]).await?;
             // Consume trailing CRLF after chunk payload
             let mut crlf = [0u8; 2];
-            let _ = reader.read_exact(&mut crlf).await?;
+            read_exact_timed(reader, &mut crlf).await?;
         }
         return Ok(out);
     }
@@ -511,8 +654,36 @@ async fn read_request_body(
         return Err(VfsError::Mount("request body exceeds maximum size".into()));
     }
     let mut body = vec![0u8; content_length];
-    reader.read_exact(&mut body).await?;
+    read_exact_timed(reader, &mut body).await?;
     Ok(body)
+}
+
+async fn read_exact_timed(
+    reader: &mut BufReader<OwnedReadHalf>,
+    mut buf: &mut [u8],
+) -> Result<(), VfsError> {
+    while !buf.is_empty() {
+        let n = match tokio::time::timeout(IO_TIMEOUT, reader.read(buf)).await {
+            Ok(Ok(0)) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading WebDAV body",
+                )
+                .into())
+            }
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out reading WebDAV body",
+                )
+                .into())
+            }
+        };
+        buf = &mut buf[n..];
+    }
+    Ok(())
 }
 
 fn strip_prefix_path<'a>(path: &'a str, prefix: &str) -> Option<(bool, &'a str)> {
@@ -668,4 +839,21 @@ fn hex_encode(bytes: &[u8]) -> String {
         s.push(HEX[(b & 0x0f) as usize] as char);
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webdav_host_allows_loopback_and_webclient_syntax_blocks_external() {
+        assert!(is_loopback_webdav_host("127.0.0.1:54321", 54321));
+        assert!(is_loopback_webdav_host("localhost:54321", 54321));
+        assert!(is_loopback_webdav_host("127.0.0.1@54321", 54321));
+        assert!(is_loopback_webdav_host("localhost@54321", 54321));
+        assert!(is_loopback_webdav_host("[::1]:54321", 54321));
+        assert!(!is_loopback_webdav_host("127.0.0.1@99999", 54321));
+        assert!(!is_loopback_webdav_host("evil.com:54321", 54321));
+        assert!(!is_loopback_webdav_host("evil.com@54321", 54321));
+    }
 }

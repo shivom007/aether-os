@@ -1,7 +1,7 @@
 //! Local / NAS directory storage provider adapter with atomic writes & range reads.
 
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use aether_domain::ProviderKind;
@@ -33,13 +33,72 @@ impl LocalFsProvider {
     }
 
     fn safe_path(&self, name: &str) -> Result<PathBuf, ProviderError> {
-        if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
-            return Err(ProviderError::InvalidConfig(format!(
-                "invalid local shard name {name:?}"
-            )));
-        }
+        validate_shard_name(name)?;
         Ok(self.root_dir.join(name))
     }
+}
+
+/// Strictly validate a content-addressed shard filename for safe local and peer storage.
+///
+/// Rejects path separators, drive-relative or NTFS Alternate Data Stream colons (`:`),
+/// leading/trailing dots or whitespace, NUL bytes, non-ASCII control characters,
+/// reserved Windows DOS device stems (`CON`, `NUL`, `PRN`, `AUX`, `COM1..9`, `LPT1..9`),
+/// and multi-component or non-`Component::Normal` paths.
+pub fn validate_shard_name(name: &str) -> Result<(), ProviderError> {
+    if name.is_empty()
+        || name.len() > 128
+        || name == "."
+        || name == ".."
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.bytes().any(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+    {
+        return Err(ProviderError::InvalidConfig(format!(
+            "invalid shard name {name:?}"
+        )));
+    }
+    let stem = name.split('.').next().unwrap_or(name);
+    if is_windows_reserved_stem(stem) {
+        return Err(ProviderError::InvalidConfig(format!(
+            "reserved Windows device name in shard {name:?}"
+        )));
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(ProviderError::InvalidConfig(format!(
+            "invalid shard path component {name:?}"
+        ))),
+    }
+}
+
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 #[async_trait]
@@ -57,7 +116,7 @@ impl StorageProvider for LocalFsProvider {
     ) -> Result<UploadReceipt, ProviderError> {
         tokio::fs::create_dir_all(&self.root_dir).await?;
         let final_path = self.safe_path(shard_name)?;
-        let part_path = self.root_dir.join(format!("{shard_name}.aetherpart"));
+        let part_path = self.safe_path(&format!("{shard_name}.aetherpart"))?;
 
         let mut file = tokio::fs::File::create(&part_path).await?;
         let mut bytes_written = 0u64;
@@ -170,5 +229,37 @@ impl StorageProvider for LocalFsProvider {
             latency_ms,
             detail: Some(format!("writable: {}", self.root_dir.display())),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_shard_name_blocks_ntfs_ads_and_reserved_names() {
+        assert!(validate_shard_name("shard_0-abc.bin").is_ok());
+        assert!(validate_shard_name("a").is_ok());
+
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "trailing.",
+            "foo/bar",
+            "foo\\bar",
+            "C:secret",
+            "shard.bin:Zone.Identifier",
+            "shard\0.bin",
+            "CON",
+            "con.txt",
+            "NUL.bin",
+            "COM1",
+            "LPT9.shard",
+            "bad space.bin",
+        ] {
+            assert!(validate_shard_name(bad).is_err(), "{bad:?} should be rejected");
+        }
     }
 }

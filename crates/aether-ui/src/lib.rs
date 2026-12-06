@@ -201,6 +201,10 @@ mod tests {
         let (mut state, mut rx) = test_app();
         let _ = state.update(Message::OpenCreateVolume(VolumeKind::Standard));
         assert!(matches!(state.modal, Modal::CreateVolume { .. }));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            UiCommand::SetWindowCaptureProtected { protected: true }
+        ));
 
         // Empty submit warns without sending command
         let _ = state.update(Message::SubmitCreateVolume);
@@ -214,6 +218,10 @@ mod tests {
         assert!(matches!(state.modal, Modal::None));
         let cmd = rx.try_recv().unwrap();
         assert!(matches!(cmd, UiCommand::CreateVolume { name, .. } if name == "My Vault"));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            UiCommand::SetWindowCaptureProtected { protected: false }
+        ));
     }
 
     #[test]
@@ -233,6 +241,10 @@ mod tests {
         // Dropping a file onto a locked volume prompts UnlockVolume modal instead of uploading
         let _ = state.update(Message::FileDropped(PathBuf::from("secret.pdf")));
         assert!(matches!(state.modal, Modal::UnlockVolume { .. }));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            UiCommand::SetWindowCaptureProtected { protected: true }
+        ));
         assert!(rx.try_recv().is_err());
 
         // Mark unlocked via engine event, close modal, drop again -> enqueues upload!
@@ -556,5 +568,59 @@ mod tests {
             state.toasts.last().map(|t| t.message.as_str()),
             Some("Appearance reset to defaults")
         );
+    }
+
+    #[test]
+    fn recovery_sheet_escapes_html_and_serves_only_once_in_memory() {
+        use std::io::{Read, Write};
+
+        let html = crate::state::render_recovery_sheet_html(
+            "Vault<script>alert(1)</script>",
+            "AETH-SECRET-1234",
+        )
+        .unwrap();
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("Cache-Control\" content=\"no-store\""));
+
+        let url = crate::state::spawn_one_time_recovery_preview(html).unwrap();
+        let addr_and_path = url.strip_prefix("http://").unwrap();
+        let (host_port, path) = addr_and_path.split_once('/').unwrap();
+
+        // Wrong token must return 404 without burning the one-time sheet
+        let mut wrong = std::net::TcpStream::connect(host_port).unwrap();
+        write!(
+            wrong,
+            "GET /wrong-token HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut wrong_resp = String::new();
+        wrong.read_to_string(&mut wrong_resp).unwrap();
+        assert!(wrong_resp.starts_with("HTTP/1.1 404"));
+
+        // First legitimate GET succeeds with no-store headers
+        let mut ok = std::net::TcpStream::connect(host_port).unwrap();
+        write!(
+            ok,
+            "GET /{path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut ok_resp = String::new();
+        ok.read_to_string(&mut ok_resp).unwrap();
+        assert!(ok_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(ok_resp.contains("Cache-Control: no-store"));
+        assert!(ok_resp.contains("AETH-SECRET-1234"));
+
+        // Second GET is rejected (connection closed / refused after one-time wipe)
+        let second = std::net::TcpStream::connect(host_port);
+        if let Ok(mut s2) = second {
+            let _ = write!(
+                s2,
+                "GET /{path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
+            );
+            let mut buf = String::new();
+            let _ = s2.read_to_string(&mut buf);
+            assert!(!buf.contains("AETH-SECRET-1234"));
+        }
     }
 }

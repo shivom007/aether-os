@@ -5,7 +5,7 @@
       Version="$(var.ProductVersion)"
       UpgradeCode="8A6B8F4C-42A1-4F90-914D-102B8A67F901"
       Scope="perUser">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Aether-OS Desktop is already installed." />
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of Aether-OS Desktop is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <StandardDirectory Id="LocalAppDataFolder">

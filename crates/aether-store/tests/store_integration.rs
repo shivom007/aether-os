@@ -220,3 +220,149 @@ async fn standard_10_4_resumable_and_job_lifecycle() {
     store.complete_job(leased3.id).await.unwrap();
     assert_eq!(store.job_counts().await.unwrap().completed, 1);
 }
+
+#[tokio::test]
+async fn delete_provider_clears_volume_and_shard_foreign_keys() {
+    let store = AetherStore::open_in_memory(mem_secrets()).await.unwrap();
+    let p_target = store
+        .create_provider(
+            ProviderKind::Peer,
+            "Old Phone",
+            br#"{"base_url":"http://100.118.0.90:17443"}"#,
+        )
+        .await
+        .unwrap();
+    let p_backup = store
+        .create_provider(ProviderKind::Local, "Local Backup", br#"{"root_dir":"./bak"}"#)
+        .await
+        .unwrap();
+
+    let vol = store
+        .create_volume(CreateVolumeInput {
+            id: VolumeId::new(),
+            name: "PhoneVault".into(),
+            description: String::new(),
+            master_key_fingerprint: "fp".into(),
+            kdf_salt: "c2FsdA==".into(),
+            crypto_version: CryptoVersion::V3,
+            volume_kind: VolumeKind::Enterprise,
+            target_provider_id: Some(p_target.id),
+            default_data_shards: 1,
+            default_parity_shards: 0,
+            encrypted_meta: None,
+        })
+        .await
+        .unwrap();
+    let shared_vol = store
+        .create_volume(CreateVolumeInput {
+            id: VolumeId::new(),
+            name: "SharedMulti".into(),
+            description: String::new(),
+            master_key_fingerprint: "fp2".into(),
+            kdf_salt: "c2FsdA==".into(),
+            crypto_version: CryptoVersion::V3,
+            volume_kind: VolumeKind::Standard,
+            target_provider_id: None,
+            default_data_shards: 1,
+            default_parity_shards: 1,
+            encrypted_meta: None,
+        })
+        .await
+        .unwrap();
+
+    let reg = store
+        .register_file(RegisterFileInput {
+            uuid: FileUuid::new(),
+            volume_id: vol.id.clone(),
+            folder_id: None,
+            name: "photo.jpg".into(),
+            size_bytes: 1024,
+            mime_type: "image/jpeg".into(),
+            thumbnail_ref: None,
+            fingerprint: Some("fp-photo".into()),
+            media_metadata: None,
+            encrypted_meta: None,
+            crypto_version: CryptoVersion::V3,
+            wrapped_dek: Some(vec![9; 60]),
+        })
+        .await
+        .unwrap();
+    let chunk = store
+        .allocate_chunk_and_shards(AllocateChunkInput {
+            file_version_id: reg.version.id,
+            chunk_index: 0,
+            chunk_size: 1024,
+            plain_size: 1024,
+            cipher_size: 1040,
+            data_shards: 1,
+            parity_shards: 0,
+            rs_codec: RsCodec::LeopardSimd,
+            provider_ids: vec![p_target.id],
+        })
+        .await
+        .unwrap();
+    store
+        .record_shard_backup(chunk.shards[0].id, p_backup.id, "bak-key")
+        .await
+        .unwrap();
+
+    let reg_shared = store
+        .register_file(RegisterFileInput {
+            uuid: FileUuid::new(),
+            volume_id: shared_vol.id.clone(),
+            folder_id: None,
+            name: "shared.bin".into(),
+            size_bytes: 1024,
+            mime_type: "application/octet-stream".into(),
+            thumbnail_ref: None,
+            fingerprint: Some("fp-shared".into()),
+            media_metadata: None,
+            encrypted_meta: None,
+            crypto_version: CryptoVersion::V3,
+            wrapped_dek: Some(vec![8; 60]),
+        })
+        .await
+        .unwrap();
+    let shared_chunk = store
+        .allocate_chunk_and_shards(AllocateChunkInput {
+            file_version_id: reg_shared.version.id,
+            chunk_index: 0,
+            chunk_size: 1024,
+            plain_size: 1024,
+            cipher_size: 1040,
+            data_shards: 1,
+            parity_shards: 1,
+            rs_codec: RsCodec::LeopardSimd,
+            provider_ids: vec![p_target.id, p_backup.id],
+        })
+        .await
+        .unwrap();
+    for s in &shared_chunk.shards {
+        store
+            .mark_shard_healthy(s.id, format!("s_{}", s.id), None)
+            .await
+            .unwrap();
+    }
+
+    // Unlinking p_target removes its single-provider vault locally without creating a delete tombstone,
+    // while keeping multi-cloud shared volumes intact with only p_target's shards pruned.
+    let removed = store.delete_provider(p_target.id).await.unwrap();
+    assert_eq!(removed, vec![vol.id.clone()]);
+    assert!(matches!(
+        store.get_provider(p_target.id).await,
+        Err(StoreError::NotFound { .. })
+    ));
+    assert!(matches!(
+        store.get_volume(&vol.id).await,
+        Err(StoreError::NotFound { .. })
+    ));
+
+    let snap = store.export_catalog_snapshot().await.unwrap();
+    assert!(
+        snap.tombstones.is_empty(),
+        "unlinking a provider must remove corresponding vaults locally without emitting volume tombstones"
+    );
+
+    let shared_health = store.get_volume_health(&shared_vol.id).await.unwrap();
+    assert_eq!(shared_health.healthy_shards, 1);
+}

@@ -11,6 +11,7 @@ pub mod coordinator;
 pub mod error;
 pub mod peer_protocol;
 pub mod protocol;
+pub mod tls_server;
 
 pub use client::RemoteControlClient;
 pub use coordinator::{SyncCoordinator, SyncReport};
@@ -21,6 +22,7 @@ pub use peer_protocol::{
     PairResponseBundle, PairingPayload, PeerClient, PeerHealthResponse, PeerSyncRequest,
     PeerSyncResponse, SealedPairResponse, SyncedProviderPayload,
 };
+pub use tls_server::{load_or_create_node_tls_identity, serve_tls_router};
 pub use protocol::{
     AuthTokenResponse, HealthResponse, SyncCheckpoint, SyncDeltaEvent, SyncDeltaResponse,
     SyncPushResponse, SyncPushVolume, TransferLeaseRequest, TransferLeaseResponse,

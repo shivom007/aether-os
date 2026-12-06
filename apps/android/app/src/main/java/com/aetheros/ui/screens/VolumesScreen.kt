@@ -106,18 +106,23 @@ fun VolumesScreen(
             hasBiometricKey = hasBio,
             hasRecoveryKit = unlockTargetHasKit,
             onBiometricUnlock = {
-                BiometricAuthHelper.authenticate(
-                    context = context,
-                    title = "Unlock \"${target.name}\"",
-                    subtitle = "Confirm biometrics or device PIN to unlock vault",
-                    onSuccess = {
-                        viewModel.unlockBiometrically(target.id) {
-                            unlockTarget = null
-                            navController.navigate("browser/${target.id}")
-                        }
-                    },
-                    onError = { _ -> }
-                )
+                viewModel.createBiometricUnwrapCipher().onSuccess { cipher ->
+                    BiometricAuthHelper.authenticateWithCipher(
+                        context = context,
+                        title = "Unlock \"${target.name}\"",
+                        subtitle = "Confirm Class 3 biometrics to unwrap vault key",
+                        cipher = cipher,
+                        onSuccess = { authedCipher ->
+                            viewModel.unlockBiometrically(target.id, authedCipher) {
+                                unlockTarget = null
+                                navController.navigate("browser/${target.id}")
+                            }
+                        },
+                        onError = { msg -> viewModel.reportDialogError(msg) }
+                    )
+                }.onFailure { err ->
+                    viewModel.reportDialogError(err.message ?: "Biometric key unavailable")
+                }
             },
             onRecoverWithKey = { recoveryKey ->
                 viewModel.recoverWithKey(target.id, recoveryKey) {

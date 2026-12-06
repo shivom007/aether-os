@@ -112,11 +112,22 @@ class VolumesViewModel @Inject constructor(
         }
     }
 
-    fun unlockBiometrically(volumeId: String, onSuccess: () -> Unit) {
+    fun createBiometricUnwrapCipher(): Result<javax.crypto.Cipher> =
+        vaultRepo.createBiometricUnwrapCipher()
+
+    fun reportDialogError(message: String) {
+        _dialogError.value = message
+    }
+
+    fun unlockBiometrically(
+        volumeId: String,
+        authenticatedCipher: javax.crypto.Cipher,
+        onSuccess: () -> Unit
+    ) {
         viewModelScope.launch {
             _isBusy.value = true
             _dialogError.value = null
-            val res = vaultRepo.unlockVolumeBiometrically(volumeId)
+            val res = vaultRepo.unlockVolumeBiometrically(volumeId, authenticatedCipher)
             _isBusy.value = false
             res.onSuccess {
                 onSuccess()

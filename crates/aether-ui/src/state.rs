@@ -286,6 +286,8 @@ pub struct AppState {
     pub peer_url_input: String,
     /// Pre-rendered SVG bytes for the active QR pairing code.
     pub pairing_qr_svg: Option<Vec<u8>>,
+    /// Pre-rendered crisp RGBA image handle for the active QR pairing code.
+    pub pairing_qr_image: Option<iced::widget::image::Handle>,
     /// Whether a Desktop peer sync is currently running.
     pub sync_in_progress: bool,
     /// File row ids currently pinned for offline encrypted access.
@@ -297,6 +299,7 @@ pub struct AppState {
     appearance_path: Option<PathBuf>,
     last_frame_instant: Option<Instant>,
     next_toast_id: u64,
+    capture_protected: bool,
     cmd_tx: mpsc::Sender<UiCommand>,
 }
 
@@ -523,6 +526,8 @@ pub enum Message {
     RevokePairedDevice(String),
     /// Trigger an immediate peer sync & catalog refresh from Desktop.
     SyncPeers,
+    /// Toggle whether paired mobile phones are allowed to mint delegated sub-pairings.
+    ToggleDelegatedPairing(bool),
     /// Toggle minimize-to-tray behavior on window close.
     ToggleMinimizeToTray(bool),
     /// Window close event intercepted from Iced (`exit_on_close_request(false)`).
@@ -610,6 +615,7 @@ impl AppState {
             peer_state: None,
             peer_url_input: String::new(),
             pairing_qr_svg: None,
+            pairing_qr_image: None,
             sync_in_progress: false,
             pinned_file_ids: HashSet::new(),
             vault_health: HashMap::new(),
@@ -617,6 +623,7 @@ impl AppState {
             appearance_path,
             last_frame_instant: None,
             next_toast_id: 1,
+            capture_protected: false,
             cmd_tx,
         };
         state.send_cmd(UiCommand::RefreshAll);
@@ -664,8 +671,38 @@ impl AppState {
         self.breadcrumbs.last().and_then(|(id, _)| *id)
     }
 
+    fn should_exclude_capture(&self) -> bool {
+        matches!(
+            &self.modal,
+            Modal::CreateVolume { .. }
+                | Modal::UnlockVolume { .. }
+                | Modal::AddS3Provider { .. }
+                | Modal::StartOAuth { .. }
+                | Modal::RecoveryKitModal { .. }
+        ) || (self.route == Route::Settings
+            && self
+                .peer_state
+                .as_ref()
+                .and_then(|p| p.active_pairing.as_ref())
+                .is_some())
+    }
+
+    fn sync_capture_protection(&mut self) {
+        let desired = self.should_exclude_capture();
+        if desired != self.capture_protected {
+            self.capture_protected = desired;
+            self.send_cmd(UiCommand::SetWindowCaptureProtected { protected: desired });
+        }
+    }
+
     /// Pure MVU state reducer.
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.update_inner(message);
+        self.sync_capture_protection();
+        task
+    }
+
+    fn update_inner(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Navigate(route) => {
                 self.open_vault_menu = None;
@@ -1393,7 +1430,15 @@ impl AppState {
             }
             Message::CopyToClipboard(value, confirm_msg) => {
                 self.push_toast(UiToastLevel::Success, confirm_msg);
-                iced::clipboard::write(value)
+                #[cfg(windows)]
+                {
+                    self.send_cmd(UiCommand::CopySecretToClipboard { value });
+                    Task::none()
+                }
+                #[cfg(not(windows))]
+                {
+                    iced::clipboard::write(value)
+                }
             }
             Message::OpenMountedDrive(path) => {
                 #[cfg(not(test))]
@@ -1598,6 +1643,10 @@ impl AppState {
                 }
                 Task::none()
             }
+            Message::ToggleDelegatedPairing(enabled) => {
+                self.send_cmd(UiCommand::SetDelegatedPairingEnabled { enabled });
+                Task::none()
+            }
             Message::ToggleUnlockRecoveryMode(flag) => {
                 if let Modal::UnlockVolume {
                     use_recovery_key, ..
@@ -1624,15 +1673,17 @@ impl AppState {
                 Task::none()
             }
             Message::ExportRecoveryKitHtml(volume_name, recovery_key) => {
-                match write_printable_recovery_sheet(&volume_name, &recovery_key) {
-                    Ok(path) => {
+                match render_recovery_sheet_html(&volume_name, &recovery_key)
+                    .and_then(spawn_one_time_recovery_preview)
+                {
+                    Ok(url) => {
                         #[cfg(not(test))]
-                        let _ = open::that(&path);
+                        let _ = open::that(&url);
                         #[cfg(test)]
-                        let _ = path;
+                        let _ = url;
                         self.push_toast(
                             UiToastLevel::Success,
-                            "Opened printable recovery sheet",
+                            "Opened printable recovery sheet (one-time preview)",
                         );
                     }
                     Err(e) => self.push_toast(UiToastLevel::Error, e),
@@ -1749,8 +1800,42 @@ impl AppState {
                         volumes,
                         unlocked_ids,
                     } => {
+                        let valid_ids: HashSet<VolumeId> =
+                            volumes.iter().map(|v| v.id.clone()).collect();
                         self.volumes = volumes;
                         self.unlocked_volumes = unlocked_ids.into_iter().collect();
+                        self.recent_files.retain(|r| valid_ids.contains(&r.volume_id));
+                        self.mounts.retain(|k, _| valid_ids.contains(k));
+                        self.revealed_mount_commands
+                            .retain(|k| valid_ids.contains(k));
+                        if self
+                            .open_vault_menu
+                            .as_ref()
+                            .is_some_and(|v| !valid_ids.contains(v))
+                        {
+                            self.open_vault_menu = None;
+                        }
+                        if self
+                            .details_vault_id
+                            .as_ref()
+                            .is_some_and(|v| !valid_ids.contains(v))
+                        {
+                            self.details_vault_id = None;
+                        }
+                        let active_removed = match &self.route {
+                            Route::Browser(active) => !valid_ids.contains(active),
+                            Route::MediaPlayer { volume_id, .. } => {
+                                !valid_ids.contains(volume_id)
+                            }
+                            _ => false,
+                        };
+                        if active_removed {
+                            self.media_player = None;
+                            self.breadcrumbs.clear();
+                            self.folders.clear();
+                            self.files.clear();
+                            self.route = Route::Volumes;
+                        }
                     }
                     UiEvent::VolumeLockChanged {
                         volume_id,
@@ -1830,6 +1915,17 @@ impl AppState {
                     }
                     UiEvent::ProvidersLoaded(list) => {
                         self.providers = list;
+                        if let Modal::CreateVolume {
+                            ref mut target_provider_id,
+                            ..
+                        } = self.modal
+                        {
+                            let valid = target_provider_id
+                                .is_some_and(|id| self.providers.iter().any(|p| p.id == id));
+                            if !valid {
+                                *target_provider_id = self.providers.first().map(|p| p.id);
+                            }
+                        }
                     }
                     UiEvent::JobsLoaded {
                         counts,
@@ -1899,17 +1995,26 @@ impl AppState {
                         if self.peer_url_input.is_empty() {
                             self.peer_url_input = peer_state.advertised_url.clone();
                         }
+                        self.pairing_qr_image = peer_state
+                            .active_pairing
+                            .as_ref()
+                            .and_then(|s| render_crisp_qr_image(&s.pairing_uri));
                         self.pairing_qr_svg = peer_state.active_pairing.as_ref().and_then(|s| {
-                            qrcode::QrCode::new(s.pairing_uri.as_bytes())
-                                .ok()
-                                .map(|code| {
-                                    code.render::<qrcode::render::svg::Color<'_>>()
-                                        .min_dimensions(176, 176)
-                                        .dark_color(qrcode::render::svg::Color("#111418"))
-                                        .light_color(qrcode::render::svg::Color("#ffffff"))
-                                        .build()
-                                        .into_bytes()
-                                })
+                            qrcode::QrCode::with_error_correction_level(
+                                s.pairing_uri.as_bytes(),
+                                qrcode::EcLevel::L,
+                            )
+                            .or_else(|_| qrcode::QrCode::new(s.pairing_uri.as_bytes()))
+                            .ok()
+                            .map(|code| {
+                                code.render::<qrcode::render::svg::Color<'_>>()
+                                    .min_dimensions(260, 260)
+                                    .quiet_zone(true)
+                                    .dark_color(qrcode::render::svg::Color("#000000"))
+                                    .light_color(qrcode::render::svg::Color("#ffffff"))
+                                    .build()
+                                    .into_bytes()
+                            })
                         });
                         self.peer_state = Some(peer_state);
                     }
@@ -2021,10 +2126,11 @@ fn escape_html(raw: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn write_printable_recovery_sheet(
+/// Render a self-contained HTML printable Recovery Kit with escaped fields and `no-store` meta tags.
+pub fn render_recovery_sheet_html(
     volume_name: &str,
     recovery_key: &str,
-) -> Result<PathBuf, String> {
+) -> Result<String, String> {
     let qr_svg = qrcode::QrCode::new(recovery_key.as_bytes())
         .map_err(|e| format!("failed to encode recovery QR: {e}"))?
         .render::<qrcode::render::svg::Color<'_>>()
@@ -2034,9 +2140,9 @@ fn write_printable_recovery_sheet(
         .build();
     let safe_name = escape_html(volume_name);
     let safe_key = escape_html(recovery_key);
-    let html = format!(
+    Ok(format!(
         r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Aether-OS Recovery Kit — {safe_name}</title>
+<html lang="en"><head><meta charset="utf-8"><meta http-equiv="Cache-Control" content="no-store"><meta name="referrer" content="no-referrer"><title>Aether-OS Recovery Kit — {safe_name}</title>
 <style>
 body{{font-family:system-ui,-apple-system,sans-serif;max-width:680px;margin:40px auto;padding:24px;color:#0f172a;}}
 .card{{border:2px solid #16a34a;border-radius:12px;padding:28px;background:#f8fafc;}}
@@ -2051,10 +2157,122 @@ body{{font-family:system-ui,-apple-system,sans-serif;max-width:680px;margin:40px
 <div class="qr">{qr_svg}</div>
 <p><button onclick="window.print()">Print Recovery Sheet</button></p>
 </div></body></html>"#
-    );
-    let out_path = std::env::temp_dir().join(format!("aether-recovery-{}.html", Uuid::new_v4()));
-    std::fs::write(&out_path, html).map_err(|e| format!("failed to write recovery sheet: {e}"))?;
-    Ok(out_path)
+    ))
+}
+
+/// Serve `html` strictly once over loopback HTTP with `Cache-Control: no-store` (zero temp files on disk)
+/// and return the one-time `http://127.0.0.1:<port>/<token>` URL.
+pub fn spawn_one_time_recovery_preview(mut html: String) -> Result<String, String> {
+    use std::io::{Read, Write};
+    use zeroize::Zeroize;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("failed to bind local recovery preview socket: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("failed to inspect recovery preview address: {e}"))?
+        .port();
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("failed to configure recovery preview socket: {e}"))?;
+    let token = Uuid::new_v4().simple().to_string();
+    let expected_path = format!("/{token}");
+    let url = format!("http://127.0.0.1:{port}{expected_path}");
+
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut lines = req.lines();
+                    let first = lines.next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let host_ok = lines
+                        .filter_map(|l| l.split_once(':'))
+                        .find(|(k, _)| k.trim().eq_ignore_ascii_case("host"))
+                        .map(|(_, v)| {
+                            let h = v.trim();
+                            h == format!("127.0.0.1:{port}")
+                                || h.eq_ignore_ascii_case(&format!("localhost:{port}"))
+                                || h == "127.0.0.1"
+                                || h.eq_ignore_ascii_case("localhost")
+                        })
+                        .unwrap_or(false);
+
+                    if method == "GET" && path == expected_path && host_ok {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store, no-cache, must-revalidate, max-age=0\r\nPragma: no-cache\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            html.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(html.as_bytes());
+                        let _ = stream.flush();
+                        html.zeroize();
+                        return;
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        let _ = stream.flush();
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(_) => break,
+            }
+        }
+        html.zeroize();
+    });
+
+    Ok(url)
+}
+
+fn render_crisp_qr_image(uri: &str) -> Option<iced::widget::image::Handle> {
+    let code = qrcode::QrCode::with_error_correction_level(uri.as_bytes(), qrcode::EcLevel::L)
+        .or_else(|_| qrcode::QrCode::new(uri.as_bytes()))
+        .ok()?;
+    let colors = code.to_colors();
+    let side = code.width();
+    if side == 0 || colors.len() != side * side {
+        return None;
+    }
+    let quiet = 4usize;
+    let total_modules = side + quiet * 2;
+    let scale = (280usize / total_modules).max(4);
+    let img_side = total_modules * scale;
+    let mut rgba = vec![255u8; img_side * img_side * 4];
+    for my in 0..side {
+        for mx in 0..side {
+            if matches!(colors[my * side + mx], qrcode::Color::Dark) {
+                let py0 = (my + quiet) * scale;
+                let px0 = (mx + quiet) * scale;
+                for dy in 0..scale {
+                    let row = (py0 + dy) * img_side;
+                    for dx in 0..scale {
+                        let off = (row + px0 + dx) * 4;
+                        rgba[off] = 0x00;
+                        rgba[off + 1] = 0x00;
+                        rgba[off + 2] = 0x00;
+                        rgba[off + 3] = 0xff;
+                    }
+                }
+            }
+        }
+    }
+    Some(iced::widget::image::Handle::from_rgba(
+        u32::try_from(img_side).ok()?,
+        u32::try_from(img_side).ok()?,
+        rgba,
+    ))
 }
 
 /// Strip URLs (`http://...` / `https://...`) so raw local endpoints never appear inside toasts.

@@ -34,7 +34,7 @@ pub struct PairedDeviceRecord {
 /// Persisted Desktop peer connection stored on Android (or a client peer).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerConfigRecord {
-    /// Advertised peer base URL (e.g. `http://100.64.0.5:17443`).
+    /// Advertised peer base URL (e.g. `https://100.64.0.5:17443`).
     pub peer_url: String,
     /// Local client device UUID.
     pub device_id: String,
@@ -42,6 +42,12 @@ pub struct PeerConfigRecord {
     pub device_name: String,
     /// Decrypted bearer device token.
     pub device_token: String,
+    /// Dedicated transport key separate from `device_token` for AEAD peer payloads.
+    #[serde(default)]
+    pub transport_key: Option<String>,
+    /// Pinned SHA-256 certificate fingerprint (base64url) of the peer TLS server.
+    #[serde(default)]
+    pub cert_sha256: Option<String>,
     /// RFC 3339 timestamp of the last successful catalog sync.
     pub last_sync_at: Option<String>,
 }
@@ -315,16 +321,34 @@ impl AetherStore {
         token_hash: &str,
         paired_via: Option<&str>,
     ) -> Result<PairedDeviceRecord, StoreError> {
+        self.register_paired_device_full(device_id, device_name, token_hash, paired_via, None)
+            .await
+    }
+
+    /// Register or re-pair an authenticated peer device with a separate sealed transport key.
+    pub async fn register_paired_device_full(
+        &self,
+        device_id: &str,
+        device_name: &str,
+        token_hash: &str,
+        paired_via: Option<&str>,
+        transport_key: Option<&str>,
+    ) -> Result<PairedDeviceRecord, StoreError> {
         let now = now_rfc3339();
+        let sealed_tk = match transport_key.filter(|k| !k.trim().is_empty()) {
+            Some(tk) => Some(seal_provider_config(self.wrapping_key(), tk.as_bytes())?),
+            None => None,
+        };
         sqlx::query(
-            "INSERT INTO paired_devices (device_id, device_name, token_hash, created_at, last_seen_at, revoked, paired_via)
-             VALUES (?, ?, ?, ?, ?, 0, ?)
+            "INSERT INTO paired_devices (device_id, device_name, token_hash, created_at, last_seen_at, revoked, paired_via, sealed_transport_key)
+             VALUES (?, ?, ?, ?, ?, 0, ?, ?)
              ON CONFLICT(device_id) DO UPDATE SET
                  device_name = excluded.device_name,
                  token_hash = excluded.token_hash,
                  last_seen_at = excluded.last_seen_at,
                  revoked = 0,
-                 paired_via = COALESCE(excluded.paired_via, paired_devices.paired_via)",
+                 paired_via = COALESCE(excluded.paired_via, paired_devices.paired_via),
+                 sealed_transport_key = COALESCE(excluded.sealed_transport_key, paired_devices.sealed_transport_key)",
         )
         .bind(device_id)
         .bind(device_name)
@@ -332,6 +356,7 @@ impl AetherStore {
         .bind(&now)
         .bind(&now)
         .bind(paired_via)
+        .bind(sealed_tk)
         .execute(&self.pool)
         .await?;
         Ok(PairedDeviceRecord {
@@ -349,11 +374,22 @@ impl AetherStore {
         &self,
         token_hash: &str,
     ) -> Result<Option<PairedDeviceRecord>, StoreError> {
+        Ok(self
+            .verify_paired_device_token_with_key(token_hash)
+            .await?
+            .map(|(rec, _)| rec))
+    }
+
+    /// Verify a bearer token SHA-256 hash and also unwrap the device's separate transport key if present.
+    pub async fn verify_paired_device_token_with_key(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<(PairedDeviceRecord, Option<Zeroizing<String>>)>, StoreError> {
         if token_hash.trim().is_empty() || token_hash.starts_with("__roster__:") {
             return Ok(None);
         }
         let row = sqlx::query(
-            "SELECT device_id, device_name, created_at, last_seen_at, revoked, paired_via
+            "SELECT device_id, device_name, created_at, last_seen_at, revoked, paired_via, sealed_transport_key
              FROM paired_devices
              WHERE token_hash = ? AND token_hash != '' AND token_hash NOT LIKE '__roster__:%' AND revoked = 0",
         )
@@ -363,14 +399,28 @@ impl AetherStore {
         match row {
             Some(r) => {
                 let revoked_int: i64 = r.try_get("revoked")?;
-                Ok(Some(PairedDeviceRecord {
-                    device_id: r.try_get("device_id")?,
-                    device_name: r.try_get("device_name")?,
-                    created_at: r.try_get("created_at")?,
-                    last_seen_at: r.try_get("last_seen_at")?,
-                    revoked: revoked_int != 0,
-                    paired_via: r.try_get("paired_via").ok().flatten(),
-                }))
+                let sealed_tk: Option<Vec<u8>> = r.try_get("sealed_transport_key").ok().flatten();
+                let transport_key = match sealed_tk {
+                    Some(blob) if !blob.is_empty() => {
+                        let raw = open_provider_config(self.wrapping_key(), &blob)?;
+                        let s = String::from_utf8(raw.to_vec()).map_err(|e| {
+                            StoreError::CorruptData(format!("invalid peer transport key utf8: {e}"))
+                        })?;
+                        Some(Zeroizing::new(s))
+                    }
+                    _ => None,
+                };
+                Ok(Some((
+                    PairedDeviceRecord {
+                        device_id: r.try_get("device_id")?,
+                        device_name: r.try_get("device_name")?,
+                        created_at: r.try_get("created_at")?,
+                        last_seen_at: r.try_get("last_seen_at")?,
+                        revoked: revoked_int != 0,
+                        paired_via: r.try_get("paired_via").ok().flatten(),
+                    },
+                    transport_key,
+                )))
             }
             None => Ok(None),
         }
@@ -426,23 +476,31 @@ impl AetherStore {
     // Android / client peer_config persistence
     // ---------------------------------------------------------------------
 
-    /// Persist the paired Desktop URL and sealed bearer token on the client device.
+    /// Persist the paired Desktop URL, sealed bearer token, transport key, and TLS pin on the client device.
     pub async fn save_peer_config(&self, cfg: &PeerConfigRecord) -> Result<(), StoreError> {
         let sealed = seal_provider_config(self.wrapping_key(), cfg.device_token.as_bytes())?;
+        let sealed_tk = match cfg.transport_key.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(tk) => Some(seal_provider_config(self.wrapping_key(), tk.as_bytes())?),
+            None => None,
+        };
         sqlx::query(
-            "INSERT INTO peer_config (id, peer_url, device_id, device_name, encrypted_token, last_sync_at)
-             VALUES (1, ?, ?, ?, ?, ?)
+            "INSERT INTO peer_config (id, peer_url, device_id, device_name, encrypted_token, encrypted_transport_key, cert_sha256, last_sync_at)
+             VALUES (1, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET
                  peer_url = excluded.peer_url,
                  device_id = excluded.device_id,
                  device_name = excluded.device_name,
                  encrypted_token = excluded.encrypted_token,
+                 encrypted_transport_key = COALESCE(excluded.encrypted_transport_key, peer_config.encrypted_transport_key),
+                 cert_sha256 = COALESCE(excluded.cert_sha256, peer_config.cert_sha256),
                  last_sync_at = excluded.last_sync_at",
         )
         .bind(&cfg.peer_url)
         .bind(&cfg.device_id)
         .bind(&cfg.device_name)
         .bind(sealed)
+        .bind(sealed_tk)
+        .bind(&cfg.cert_sha256)
         .bind(&cfg.last_sync_at)
         .execute(&self.pool)
         .await?;
@@ -452,7 +510,7 @@ impl AetherStore {
     /// Load the persisted Desktop peer connection, if paired.
     pub async fn load_peer_config(&self) -> Result<Option<PeerConfigRecord>, StoreError> {
         let row = sqlx::query(
-            "SELECT peer_url, device_id, device_name, encrypted_token, last_sync_at
+            "SELECT peer_url, device_id, device_name, encrypted_token, encrypted_transport_key, cert_sha256, last_sync_at
              FROM peer_config
              WHERE id = 1",
         )
@@ -465,13 +523,55 @@ impl AetherStore {
         let token_bytes = open_provider_config(self.wrapping_key(), &sealed)?;
         let device_token = String::from_utf8(token_bytes.to_vec())
             .map_err(|e| StoreError::CorruptData(format!("invalid peer token utf8: {e}")))?;
+        let sealed_tk: Option<Vec<u8>> = r
+            .try_get("encrypted_transport_key")
+            .ok()
+            .flatten();
+        let transport_key = match sealed_tk {
+            Some(blob) if !blob.is_empty() => {
+                let raw = open_provider_config(self.wrapping_key(), &blob)?;
+                Some(String::from_utf8(raw.to_vec()).map_err(|e| {
+                    StoreError::CorruptData(format!("invalid peer transport key utf8: {e}"))
+                })?)
+            }
+            _ => None,
+        };
         Ok(Some(PeerConfigRecord {
             peer_url: r.try_get("peer_url")?,
             device_id: r.try_get("device_id")?,
             device_name: r.try_get("device_name")?,
             device_token,
+            transport_key,
+            cert_sha256: r.try_get("cert_sha256").ok().flatten(),
             last_sync_at: r.try_get("last_sync_at")?,
         }))
+    }
+
+    /// Load the encrypted serialized TLS identity blob for this node, if initialized.
+    pub async fn load_sealed_node_tls(&self) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+        let row = sqlx::query("SELECT encrypted_identity FROM local_node_tls WHERE id = 1")
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let sealed: Vec<u8> = r.try_get("encrypted_identity")?;
+        let plain = open_provider_config(self.wrapping_key(), &sealed)?;
+        Ok(Some(plain))
+    }
+
+    /// Persist the encrypted serialized TLS identity blob for this node.
+    pub async fn save_sealed_node_tls(&self, plain_json: &[u8]) -> Result<(), StoreError> {
+        let sealed = seal_provider_config(self.wrapping_key(), plain_json)?;
+        sqlx::query(
+            "INSERT INTO local_node_tls (id, encrypted_identity)
+             VALUES (1, ?)
+             ON CONFLICT(id) DO UPDATE SET encrypted_identity = excluded.encrypted_identity",
+        )
+        .bind(sealed)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Update `last_sync_at` on `peer_config`.
@@ -547,27 +647,118 @@ impl AetherStore {
         display_name: &str,
         config_json: &[u8],
     ) -> Result<i64, StoreError> {
+        self.upsert_synced_provider_scoped(None, sync_key, kind, display_name, config_json)
+            .await
+    }
+
+    /// Insert or update a synced provider with provenance validation and kind/endpoint immutability.
+    ///
+    /// When `caller_origin` is `Some(device_id)` (authenticated peer sync):
+    /// - Rejects `Local` providers or switching `provider_kind`.
+    /// - Prevents overriding existing locally-created providers or providers owned by another peer
+    ///   with modified credentials/endpoints (`RemotePeer.base_url`, `cert_sha256`, or S3/OAuth).
+    pub async fn upsert_synced_provider_scoped(
+        &self,
+        caller_origin: Option<&str>,
+        sync_key: &str,
+        kind: ProviderKind,
+        display_name: &str,
+        config_json: &[u8],
+    ) -> Result<i64, StoreError> {
+        if sync_key.trim().is_empty() {
+            return Err(StoreError::Conflict("sync_key must not be empty".into()));
+        }
+        let incoming_val: serde_json::Value = serde_json::from_slice(config_json)?;
+        let incoming_type = incoming_val
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if incoming_type == "local" || kind == ProviderKind::Local {
+            return Err(StoreError::Conflict(
+                "cannot inject Local filesystem provider over peer sync".into(),
+            ));
+        }
+
+        let incoming_base_url = incoming_val
+            .get("base_url")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().trim_end_matches('/').to_owned());
+        let incoming_cert_sha = incoming_val
+            .get("cert_sha256")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_owned());
+
         let sealed = seal_provider_config(self.wrapping_key(), config_json)?;
         let now = now_rfc3339();
-        let existing: Option<(i64, String)> = sqlx::query_as(
-            "SELECT id, provider_kind FROM user_providers WHERE sync_key = ?",
+        let existing: Option<(i64, String, Vec<u8>, Option<String>)> = sqlx::query_as(
+            "SELECT id, provider_kind, encrypted_config, origin_device_id
+             FROM user_providers
+             WHERE sync_key = ?",
         )
         .bind(sync_key)
         .fetch_optional(&self.pool)
         .await?;
-        if let Some((id, existing_kind)) = existing {
-            if existing_kind == "local" && kind == ProviderKind::Peer {
+
+        if let Some((id, existing_kind, existing_enc, existing_origin)) = existing {
+            if existing_kind == "local" {
                 return Ok(id);
             }
+            let want_kind = provider_kind_str(kind);
+            if existing_kind != want_kind {
+                return Err(StoreError::Conflict(format!(
+                    "peer sync cannot change provider kind of {sync_key} from {existing_kind} to {want_kind}"
+                )));
+            }
+
+            if let Some(caller) = caller_origin {
+                let existing_plain = open_provider_config(self.wrapping_key(), &existing_enc)?;
+                let existing_val: serde_json::Value =
+                    serde_json::from_slice(&existing_plain).unwrap_or(serde_json::Value::Null);
+
+                // Locally owned cloud/S3 providers (`origin_device_id IS NULL`) cannot be hijacked by peers.
+                let is_owner = existing_origin.as_deref() == Some(caller);
+                if !is_owner {
+                    if kind != ProviderKind::Peer {
+                        // Do not allow a non-owner peer to overwrite cloud credentials or custom endpoints.
+                        if existing_val != incoming_val {
+                            return Err(StoreError::Conflict(format!(
+                                "peer {caller} is not owner of cloud provider {sync_key}"
+                            )));
+                        }
+                        return Ok(id);
+                    }
+                    let existing_base = existing_val
+                        .get("base_url")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().trim_end_matches('/'));
+                    let existing_cert = existing_val
+                        .get("cert_sha256")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim);
+                    if existing_base != incoming_base_url.as_deref() {
+                        return Err(StoreError::Conflict(format!(
+                            "peer {caller} cannot redirect RemotePeer base_url for {sync_key}"
+                        )));
+                    }
+                    if existing_cert.is_some() && existing_cert != incoming_cert_sha.as_deref() {
+                        return Err(StoreError::Conflict(format!(
+                            "peer {caller} cannot alter pinned TLS certificate for {sync_key}"
+                        )));
+                    }
+                }
+            }
+
             sqlx::query(
                 "UPDATE user_providers
-                 SET provider_kind = ?, display_name = ?, encrypted_config = ?, updated_at = ?
+                 SET provider_kind = ?, display_name = ?, encrypted_config = ?, updated_at = ?,
+                     origin_device_id = COALESCE(origin_device_id, ?)
                  WHERE id = ?",
             )
-            .bind(provider_kind_str(kind))
+            .bind(want_kind)
             .bind(display_name)
             .bind(sealed)
             .bind(&now)
+            .bind(caller_origin)
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -576,8 +767,8 @@ impl AetherStore {
             let res = sqlx::query(
                 "INSERT INTO user_providers (
                     provider_kind, display_name, encrypted_config, status,
-                    ewma_latency_ms, last_checked_at, created_at, updated_at, sync_key
-                 ) VALUES (?, ?, ?, 'unknown', NULL, NULL, ?, ?, ?)",
+                    ewma_latency_ms, last_checked_at, created_at, updated_at, sync_key, origin_device_id
+                 ) VALUES (?, ?, ?, 'unknown', NULL, NULL, ?, ?, ?, ?)",
             )
             .bind(provider_kind_str(kind))
             .bind(display_name)
@@ -585,6 +776,7 @@ impl AetherStore {
             .bind(&now)
             .bind(&now)
             .bind(sync_key)
+            .bind(caller_origin)
             .execute(&self.pool)
             .await?;
             Ok(res.last_insert_rowid())

@@ -66,7 +66,7 @@ fn generate_blocking(path: &Path, mime_hint: &str) -> Result<Option<Vec<u8>>, Me
 }
 
 fn extract_video_frame_jpeg(path: &Path, seek_ts: &str) -> Option<Vec<u8>> {
-    let mut cmd = std::process::Command::new("ffmpeg");
+    let mut cmd = crate::bin_resolve::trusted_command("ffmpeg")?;
     cmd.args([
         "-v",
         "error",

@@ -26,6 +26,7 @@ mod engine;
 mod hygiene;
 mod kdf;
 mod metadata;
+pub mod os_security;
 mod recovery;
 
 pub use engine::{
@@ -34,6 +35,11 @@ pub use engine::{
     FileDek,
 };
 pub use hygiene::{lock_memory_best_effort, UnlockedVolumeKey};
+pub use os_security::{
+    clear_clipboard_if_matches_sha256, harden_process_search_path, restrict_path_owner_only,
+    set_process_windows_capture_excluded, windows_system_directory, windows_wnet_connect,
+    windows_wnet_disconnect, write_secret_clipboard,
+};
 pub use kdf::{derive_master_key, master_key_fingerprint, KdfParams, MasterKey};
 pub use metadata::{
     open_metadata, open_thumbnail_v1, seal_metadata, seal_thumbnail_v1, THUMBNAIL_CHUNK_INDEX,

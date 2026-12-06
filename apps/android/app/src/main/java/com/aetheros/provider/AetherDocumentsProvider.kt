@@ -28,11 +28,13 @@ import com.aetheros.nativebridge.EngineFolder
 import com.aetheros.nativebridge.EngineInfo
 import com.aetheros.nativebridge.EngineVolume
 import com.aetheros.nativebridge.SafStreamHandle
+import com.aetheros.nativebridge.SafWriteHandle
 import java.io.File
 import java.io.FileNotFoundException
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 class AetherDocumentsProvider : DocumentsProvider() {
 
@@ -43,7 +45,8 @@ class AetherDocumentsProvider : DocumentsProvider() {
         val parentDocumentId: String,
         val displayName: String,
         val mimeType: String,
-        val stageFile: File,
+        val writtenBytes: AtomicLong = AtomicLong(0L),
+        val activeHandle: AtomicLong = AtomicLong(-1L),
         val createdAtMs: Long = System.currentTimeMillis()
     )
 
@@ -55,6 +58,10 @@ class AetherDocumentsProvider : DocumentsProvider() {
     override fun onCreate(): Boolean {
         ioThread = HandlerThread("AetherSafIo").apply { start() }
         ioHandler = Handler(ioThread.looper)
+        context?.let { ctx ->
+            runCatching { File(ctx.cacheDir, "saf_staging").deleteRecursively() }
+            runCatching { File(ctx.cacheDir, "saf_thumbs").deleteRecursively() }
+        }
         return true
     }
 
@@ -248,9 +255,7 @@ class AetherDocumentsProvider : DocumentsProvider() {
             mimeType
         }
         val uid = UUID.randomUUID().toString()
-        val stageDir = File(ctx.cacheDir, "saf_staging/$uid").apply { mkdirs() }
         val safeName = File(cleanName).name.ifBlank { "file_$uid" }
-        val stageFile = File(stageDir, safeName)
         val docId = "pending:$uid"
         pendingDocs[docId] = PendingSafDocument(
             docId = docId,
@@ -258,8 +263,7 @@ class AetherDocumentsProvider : DocumentsProvider() {
             parentFolderId = parentFolderId,
             parentDocumentId = parentDocumentId,
             displayName = safeName,
-            mimeType = resolvedMime,
-            stageFile = stageFile
+            mimeType = resolvedMime
         )
         notifyChildrenChanged(ctx, parentDocumentId)
         return docId
@@ -270,7 +274,10 @@ class AetherDocumentsProvider : DocumentsProvider() {
         if (!ensureEngineReady(ctx)) throw FileNotFoundException("Engine unavailable")
 
         pendingDocs.remove(documentId)?.let { pending ->
-            pending.stageFile.parentFile?.deleteRecursively()
+            val h = pending.activeHandle.getAndSet(-1L)
+            if (h > 0L) {
+                runCatching { AetherNativeBridge.nativeAbortSafWriteStream(h) }
+            }
             notifyChildrenChanged(ctx, pending.parentDocumentId)
             return
         }
@@ -360,41 +367,11 @@ class AetherDocumentsProvider : DocumentsProvider() {
             )
         }
 
-        // Write mode for newly created pending documents or existing file overwrite.
+        // Encrypted streaming write mode (zero plaintext written to Android flash).
         val pending = pendingDocs[documentId]
-        if (pending != null) {
-            pending.stageFile.parentFile?.mkdirs()
-            if (!pending.stageFile.exists()) {
-                pending.stageFile.createNewFile()
-            }
-            return ParcelFileDescriptor.open(
-                pending.stageFile,
-                ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_READ_WRITE or ParcelFileDescriptor.MODE_TRUNCATE,
-                ioHandler
-            ) { closeErr ->
-                try {
-                    if (closeErr == null && pending.stageFile.exists()) {
-                        val res = AetherEngineJson.parseResult<EngineFile>(
-                            AetherNativeBridge.nativeUploadFile(
-                                pending.volumeId,
-                                pending.parentFolderId,
-                                pending.stageFile.absolutePath,
-                                pending.mimeType
-                            )
-                        )
-                        if (res.isSuccess) {
-                            runCatching { AetherNativeBridge.nativeSyncWithDesktop() }
-                        }
-                    }
-                } finally {
-                    pendingDocs.remove(documentId)
-                    pending.stageFile.parentFile?.deleteRecursively()
-                    notifyChildrenChanged(ctx, pending.parentDocumentId)
-                }
-            }
-        }
-
-        if (documentId.startsWith("file:")) {
+        val writeSpec = if (pending != null) {
+            Triple(pending.volumeId, pending.parentFolderId, pending.displayName to pending.mimeType)
+        } else if (documentId.startsWith("file:")) {
             val parts = documentId.split(":", limit = 4)
             if (parts.size != 4) throw FileNotFoundException("Invalid file docId: $documentId")
             val volumeId = parts[1]
@@ -403,43 +380,100 @@ class AetherDocumentsProvider : DocumentsProvider() {
                 ?: throw FileNotFoundException("Invalid fileId: $documentId")
             val existing = listDir(volumeId, parentId).files.firstOrNull { it.id == fileId }
                 ?: throw FileNotFoundException("File not found: $documentId")
-            val uid = UUID.randomUUID().toString()
-            val stageDir = File(ctx.cacheDir, "saf_staging/$uid").apply { mkdirs() }
-            val stageFile = File(stageDir, File(existing.name).name)
-            return ParcelFileDescriptor.open(
-                stageFile,
-                ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_READ_WRITE or ParcelFileDescriptor.MODE_TRUNCATE,
-                ioHandler
-            ) { closeErr ->
-                try {
-                    if (closeErr == null && stageFile.exists()) {
-                        val up = AetherEngineJson.parseResult<EngineFile>(
-                            AetherNativeBridge.nativeUploadFile(
-                                volumeId,
-                                parentId,
-                                stageFile.absolutePath,
-                                existing.mimeType
-                            )
-                        )
-                        if (up.isSuccess) {
-                            val newId = up.getOrNull()?.id
-                            if (newId != null && newId != fileId) {
-                                AetherNativeBridge.nativeDeleteFile(fileId)
-                            }
-                            runCatching { AetherNativeBridge.nativeSyncWithDesktop() }
-                        }
-                    }
-                } finally {
-                    stageDir.deleteRecursively()
-                    val parentDoc = if (parentId <= 0L) rootDocId(volumeId) else {
-                        dirDocId(volumeId, folderParents[parentId] ?: -1L, parentId)
-                    }
-                    notifyChildrenChanged(ctx, parentDoc)
-                }
-            }
+            Triple(volumeId, parentId, File(existing.name).name to existing.mimeType)
+        } else {
+            throw FileNotFoundException("Unsupported write target: $documentId")
         }
 
-        throw FileNotFoundException("Unsupported write target: $documentId")
+        val volumeId = writeSpec.first
+        val parentFolderId = writeSpec.second
+        val (fileName, mimeType) = writeSpec.third
+        val replaceFileId = if (pending == null && documentId.startsWith("file:")) {
+            documentId.split(":", limit = 4).getOrNull(3)?.toLongOrNull() ?: -1L
+        } else {
+            -1L
+        }
+        val parentDocToNotify = pending?.parentDocumentId ?: if (parentFolderId <= 0L) {
+            rootDocId(volumeId)
+        } else {
+            dirDocId(volumeId, folderParents[parentFolderId] ?: -1L, parentFolderId)
+        }
+
+        val writeHandle = AetherEngineJson.parseResult<SafWriteHandle>(
+            AetherNativeBridge.nativeOpenSafWriteStream(
+                volumeId,
+                parentFolderId,
+                fileName,
+                mimeType,
+                0L
+            )
+        ).getOrElse {
+            throw FileNotFoundException(it.message ?: "Failed to open encrypted SAF write stream")
+        }
+        pending?.activeHandle?.set(writeHandle.handle)
+
+        val storageManager = ctx.getSystemService(Context.STORAGE_SERVICE) as StorageManager
+        return storageManager.openProxyFileDescriptor(
+            ParcelFileDescriptor.MODE_WRITE_ONLY,
+            object : ProxyFileDescriptorCallback() {
+                private var totalWritten = 0L
+                private var failed = false
+
+                override fun onGetSize(): Long = totalWritten
+
+                override fun onWrite(offset: Long, size: Int, data: ByteArray): Int {
+                    if (size < 0 || offset < 0) {
+                        failed = true
+                        throw ErrnoException("onWrite", OsConstants.EINVAL)
+                    }
+                    if (size == 0) return 0
+                    val res = AetherEngineJson.parseResult<Int>(
+                        AetherNativeBridge.nativeWriteSafStreamChunk(
+                            writeHandle.handle,
+                            offset,
+                            data,
+                            size
+                        )
+                    )
+                    val written = res.getOrElse {
+                        failed = true
+                        throw ErrnoException("onWrite", OsConstants.EIO)
+                    }
+                    totalWritten = maxOf(totalWritten, offset + written)
+                    pending?.writtenBytes?.set(totalWritten)
+                    return written
+                }
+
+                override fun onFsync() {}
+
+                override fun onRelease() {
+                    try {
+                        if (!failed) {
+                            val res = AetherEngineJson.parseResult<EngineFile>(
+                                AetherNativeBridge.nativeFinishSafWriteStream(
+                                    writeHandle.handle,
+                                    replaceFileId
+                                )
+                            )
+                            if (res.isSuccess) {
+                                runCatching { AetherNativeBridge.nativeSyncWithDesktop() }
+                            }
+                        } else {
+                            runCatching {
+                                AetherNativeBridge.nativeAbortSafWriteStream(writeHandle.handle)
+                            }
+                        }
+                    } finally {
+                        if (pending != null) {
+                            pending.activeHandle.set(-1L)
+                            pendingDocs.remove(documentId)
+                        }
+                        notifyChildrenChanged(ctx, parentDocToNotify)
+                    }
+                }
+            },
+            ioHandler
+        )
     }
 
     override fun openDocumentThumbnail(
@@ -455,11 +489,21 @@ class AetherDocumentsProvider : DocumentsProvider() {
             ?: throw FileNotFoundException("Invalid fileId")
         val bytes = AetherNativeBridge.nativeLoadThumbnail(fileId)
             ?: throw FileNotFoundException("Thumbnail unavailable")
-        val thumbDir = File(ctx.cacheDir, "saf_thumbs").apply { mkdirs() }
-        val tmp = File(thumbDir, "thumb_${fileId}.jpg")
-        tmp.writeBytes(bytes)
-        val pfd = ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY)
-        return AssetFileDescriptor(pfd, 0, bytes.size.toLong())
+        val pipe = ParcelFileDescriptor.createReliablePipe()
+        val len = bytes.size.toLong()
+        ioHandler.post {
+            try {
+                ParcelFileDescriptor.AutoCloseOutputStream(pipe[1]).use { out ->
+                    out.write(bytes)
+                    out.flush()
+                }
+            } catch (_: Exception) {
+                runCatching { pipe[1].closeWithError("Thumbnail stream aborted") }
+            } finally {
+                bytes.fill(0)
+            }
+        }
+        return AssetFileDescriptor(pipe[0], 0, len)
     }
 
     private fun listVolumes(): List<EngineVolume> =
@@ -538,7 +582,7 @@ class AetherDocumentsProvider : DocumentsProvider() {
             add(Document.COLUMN_MIME_TYPE, pending.mimeType)
             add(
                 Document.COLUMN_SIZE,
-                if (pending.stageFile.exists()) pending.stageFile.length() else 0L
+                pending.writtenBytes.get()
             )
             add(Document.COLUMN_LAST_MODIFIED, pending.createdAtMs)
             add(

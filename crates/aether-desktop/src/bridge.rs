@@ -762,9 +762,33 @@ async fn handle_command(
         }
         UiCommand::UnlinkProvider { provider_id } => {
             match engine.unlink_provider(provider_id).await {
-                Ok(()) => {
-                    send_ok(evt_tx, "Provider unlinked.");
+                Ok(removed_volumes) => {
+                    let mut unmounted_any = false;
+                    for vid in &removed_volumes {
+                        {
+                            let mut guard = active_media.lock().await;
+                            if guard.as_ref().is_some_and(|h| &h.volume_id == vid) {
+                                if let Some(handle) = guard.take() {
+                                    handle.stop();
+                                    let _ = media_frame_tx.send(None);
+                                }
+                            }
+                        }
+                        if mount_manager.unmount_volume(vid).await {
+                            unmounted_any = true;
+                        }
+                    }
+                    if unmounted_any {
+                        push_mounts(mount_manager, evt_tx);
+                    }
+                    let msg = if removed_volumes.is_empty() {
+                        "Provider unlinked."
+                    } else {
+                        "Provider unlinked; its local vault listing was removed (remote files preserved)."
+                    };
+                    send_ok(evt_tx, msg);
                     push_providers(engine, evt_tx).await;
+                    push_volumes(engine, evt_tx).await;
                 }
                 Err(e) => send_err(evt_tx, e.to_string()),
             }
@@ -1046,6 +1070,36 @@ async fn handle_command(
                 }
                 None => send_ok(evt_tx, "Catalog refreshed"),
             }
+        }
+        UiCommand::SetDelegatedPairingEnabled { enabled } => {
+            if let Some(ps) = peer_server {
+                ps.set_delegated_pairing_enabled(enabled);
+                push_peer_state(Some(ps), evt_tx).await;
+                send_ok(
+                    evt_tx,
+                    if enabled {
+                        "Delegated mobile pairing enabled"
+                    } else {
+                        "Delegated mobile pairing disabled"
+                    },
+                );
+            }
+        }
+        UiCommand::CopySecretToClipboard { value } => {
+            match aether_crypto::write_secret_clipboard(&value) {
+                Ok(digest) => {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(45)).await;
+                        aether_crypto::clear_clipboard_if_matches_sha256(&digest);
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "Failed to write protected clipboard secret");
+                }
+            }
+        }
+        UiCommand::SetWindowCaptureProtected { protected } => {
+            aether_crypto::set_process_windows_capture_excluded(protected);
         }
         UiCommand::SetFilePinned { file_id, pinned } => {
             let res = if pinned {

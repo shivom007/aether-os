@@ -69,7 +69,7 @@ android {
             signingConfig = if (!System.getenv("AETHER_KEYSTORE_PATH").isNullOrBlank()) {
                 signingConfigs.getByName("release")
             } else {
-                signingConfigs.getByName("debug")
+                null
             }
         }
     }
@@ -106,16 +106,31 @@ tasks.matching { it.name.contains("merge", ignoreCase = true) && it.name.contain
     dependsOn(buildRustJni)
 }
 
+gradle.taskGraph.whenReady {
+    val releasePackaging = allTasks.any {
+        it.project == project &&
+            it.name.contains("Release") &&
+            (it.name.startsWith("assemble") || it.name.startsWith("bundle") || it.name.startsWith("package"))
+    }
+    if (releasePackaging &&
+        (System.getenv("AETHER_KEYSTORE_PATH").isNullOrBlank() ||
+            System.getenv("AETHER_KEYSTORE_PASS").isNullOrBlank())
+    ) {
+        throw GradleException(
+            "Unsigned or debug-signed Release builds are forbidden. Set AETHER_KEYSTORE_PATH, AETHER_KEYSTORE_PASS, AETHER_KEY_ALIAS, and AETHER_KEY_PASS."
+        )
+    }
+}
+
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.appcompat)
     implementation(libs.com.google.android.material)
     implementation(libs.androidx.constraintlayout)
-    
+
     // Networking
     implementation(libs.retrofit)
     implementation(libs.retrofit.converter.gson)
-    implementation(libs.okhttp.logging.interceptor)
 
     // Security (for Keystore + Biometrics)
     implementation(libs.androidx.security.crypto)

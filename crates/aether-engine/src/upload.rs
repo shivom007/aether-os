@@ -365,6 +365,7 @@ where
 }
 
 /// Encrypt, erasure-code, and upload an in-memory `Zeroizing<Vec<u8>>` payload
+/// Multi-threaded upload pipeline driven by an in-memory `Zeroizing<Vec<u8>>` buffer
 /// directly without writing plaintext temporary files to disk (for VFS write-back).
 #[allow(clippy::too_many_arguments)]
 pub async fn upload_bytes_pipeline<F, P>(
@@ -386,6 +387,61 @@ where
     F: Fn(i64) -> Option<Arc<dyn StorageProvider>> + Send + Sync,
     P: Fn(u64, u64) + Send + Sync,
 {
+    let file_size = data.len() as u64;
+    let shared = Arc::new(data);
+    upload_chunked_pipeline(
+        store,
+        compute,
+        volume,
+        unlocked_key,
+        folder_id,
+        file_name,
+        mime_type,
+        file_size,
+        options,
+        provider_ids,
+        resolve_provider,
+        move |chunk_index, chunk_size, file_size| {
+            let start = usize::try_from(u64::from(chunk_index) * chunk_size).unwrap_or(0);
+            let len = usize::try_from(file_size.saturating_sub(start as u64).min(chunk_size))
+                .unwrap_or(0);
+            let slice = if len == 0 {
+                Vec::new()
+            } else {
+                shared[start..start + len].to_vec()
+            };
+            Ok(Zeroizing::new(slice))
+        },
+        on_progress,
+        cancel,
+    )
+    .await
+}
+
+/// Multi-threaded upload pipeline driven lazily chunk-by-chunk from an encrypted staging
+/// reader so full-file plaintext never resides in RAM or unencrypted storage.
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_chunked_pipeline<F, P, C>(
+    store: &AetherStore,
+    compute: &ComputePools,
+    volume: &Volume,
+    unlocked_key: &UnlockedVolumeKey,
+    folder_id: Option<i64>,
+    file_name: &str,
+    mime_type: &str,
+    file_size: u64,
+    options: UploadOptions,
+    provider_ids: &[i64],
+    resolve_provider: F,
+    read_chunk: C,
+    on_progress: P,
+    cancel: CancellationToken,
+) -> Result<File, EngineError>
+where
+    F: Fn(i64) -> Option<Arc<dyn StorageProvider>> + Send + Sync,
+    P: Fn(u64, u64) + Send + Sync,
+    C: Fn(u32, u64, u64) -> Result<Zeroizing<Vec<u8>>, EngineError> + Send + Sync + 'static,
+{
     if volume.crypto_version == CryptoVersion::V2 {
         return Err(EngineError::Crypto(
             aether_crypto::CryptoError::LegacyWriteForbidden,
@@ -395,7 +451,6 @@ where
         return Err(EngineError::InvalidInput("file_name must not be empty".into()));
     }
 
-    let file_size = data.len() as u64;
     let kdf_salt = B64
         .decode(&volume.kdf_salt)
         .map_err(|e| EngineError::InvalidInput(format!("invalid kdf_salt: {e}")))?;
@@ -481,29 +536,31 @@ where
     let (read_tx, read_rx) =
         mpsc::channel::<Result<ReadChunkItem, EngineError>>(PIPELINE_CHANNEL_DEPTH);
     let reader_cancel = cancel.clone();
+    let read_chunk_fn = Arc::new(read_chunk);
     let reader_handle = tokio::spawn(async move {
         for chunk_index in 0..total_chunks {
             if reader_cancel.is_cancelled() {
                 let _ = read_tx.send(Err(EngineError::Cancelled)).await;
                 return;
             }
-            let start = usize::try_from(u64::from(chunk_index) * chunk_size).unwrap_or(0);
-            let len = usize::try_from(file_size.saturating_sub(start as u64).min(chunk_size))
-                .unwrap_or(0);
-            let slice = if len == 0 {
-                Vec::new()
-            } else {
-                data[start..start + len].to_vec()
-            };
-            if read_tx
-                .send(Ok(ReadChunkItem {
-                    chunk_index,
-                    plain: Zeroizing::new(slice),
-                }))
+            let rcf = Arc::clone(&read_chunk_fn);
+            let chunk_res = tokio::task::spawn_blocking(move || rcf(chunk_index, chunk_size, file_size))
                 .await
-                .is_err()
-            {
-                return;
+                .unwrap_or_else(|e| Err(EngineError::InvalidInput(format!("chunk reader task failed: {e}"))));
+            match chunk_res {
+                Ok(plain) => {
+                    if read_tx
+                        .send(Ok(ReadChunkItem { chunk_index, plain }))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = read_tx.send(Err(e)).await;
+                    return;
+                }
             }
         }
     });

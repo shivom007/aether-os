@@ -86,21 +86,34 @@ pub fn open_peer_transport_blob(
         .map_err(|_| ProviderError::Auth("peer transport blob authentication failed".into()))
 }
 
-/// Authenticated HTTP/Range storage provider backed by a paired Desktop peer.
+/// Authenticated HTTPS/Range storage provider backed by a paired Desktop or Android peer.
 #[derive(Debug, Clone)]
 pub struct RemotePeerProvider {
     client: reqwest::Client,
     base_url: String,
     remote_provider_id: i64,
     auth_token: String,
+    wire_key: Option<String>,
 }
 
 impl RemotePeerProvider {
-    /// Construct a remote peer storage provider.
+    /// Construct a remote peer storage provider without optional pin/wire key overrides.
     pub fn new(
         base_url: String,
         remote_provider_id: i64,
         auth_token: String,
+    ) -> Result<Self, ProviderError> {
+        Self::new_with_security(base_url, remote_provider_id, auth_token, None, None)
+    }
+
+    /// Construct a remote peer storage provider with pinned TLS cert SHA-256 and a
+    /// transport encryption key separate from `auth_token`.
+    pub fn new_with_security(
+        base_url: String,
+        remote_provider_id: i64,
+        auth_token: String,
+        cert_sha256: Option<String>,
+        wire_key_b64: Option<String>,
     ) -> Result<Self, ProviderError> {
         let trimmed = base_url.trim_end_matches('/').to_owned();
         if trimmed.is_empty() || auth_token.is_empty() || remote_provider_id <= 0 {
@@ -109,17 +122,24 @@ impl RemotePeerProvider {
                     .into(),
             ));
         }
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(120))
-            .build()
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
+        crate::tls::validate_endpoint_url(&trimmed, false)?;
+        let pin = cert_sha256.filter(|s| !s.trim().is_empty());
+        let wire_key = wire_key_b64.filter(|s| !s.trim().is_empty());
+        let client = crate::tls::build_peer_http_client(
+            pin.as_deref(),
+            Duration::from_secs(120),
+        )?;
         Ok(Self {
             client,
             base_url: trimmed,
             remote_provider_id,
             auth_token,
+            wire_key,
         })
+    }
+
+    fn effective_wire_key(&self) -> &str {
+        self.wire_key.as_deref().unwrap_or(&self.auth_token)
     }
 
     fn blob_url(&self, shard_name: &str) -> String {
@@ -184,7 +204,7 @@ impl StorageProvider for RemotePeerProvider {
         }
 
         let written = buf.len() as u64;
-        let wire_body = seal_peer_transport_blob(&self.auth_token, shard_name, &buf)?;
+        let wire_body = seal_peer_transport_blob(self.effective_wire_key(), shard_name, &buf)?;
         let url = self.blob_url(shard_name);
         let req = self
             .client
@@ -220,6 +240,14 @@ impl StorageProvider for RemotePeerProvider {
         let url = self.blob_url(provider_file_id);
         let mut builder = self.client.get(&url).header(AUTHORIZATION, self.bearer());
         let allow_enc = range.is_none();
+        if range.is_some()
+            && !self.base_url.starts_with("https://")
+            && !crate::tls::is_loopback_endpoint_url(&self.base_url)
+        {
+            return Err(ProviderError::InvalidConfig(
+                "remote peer Range reads require https:// transport encryption".into(),
+            ));
+        }
         if let Some(r) = range {
             if r.end > r.start {
                 builder = builder.header(RANGE, format!("bytes={}-{}", r.start, r.end - 1));
@@ -250,7 +278,7 @@ impl StorageProvider for RemotePeerProvider {
                 .bytes()
                 .await
                 .map_err(|e| ProviderError::Network(e.to_string()))?;
-            let plain = open_peer_transport_blob(&self.auth_token, provider_file_id, &sealed)?;
+            let plain = open_peer_transport_blob(self.effective_wire_key(), provider_file_id, &sealed)?;
             return Ok(crate::bytes_to_stream(
                 Bytes::from(plain),
                 crate::DEFAULT_STREAM_FRAME_BYTES,

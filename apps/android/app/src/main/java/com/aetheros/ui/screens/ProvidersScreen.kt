@@ -70,7 +70,7 @@ fun ProvidersScreen(
     unlinkTarget?.let { target ->
         ConfirmDeleteDialog(
             title = "Unlink provider?",
-            message = "Unlink \"${target.displayName}\"? Existing files stored on it will remain inaccessible until re-linked.",
+            message = "Unlink \"${target.displayName}\"? Its local vault entries will be removed from this device without deleting stored files on the provider.",
             confirmLabel = "Unlink",
             onConfirm = {
                 viewModel.unlinkProvider(target.id)

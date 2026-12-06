@@ -13,6 +13,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod audio_out;
+pub mod bin_resolve;
 pub mod cache;
 pub mod error;
 pub mod player;

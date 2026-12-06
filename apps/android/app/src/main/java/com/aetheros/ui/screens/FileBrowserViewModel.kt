@@ -111,6 +111,13 @@ class FileBrowserViewModel @Inject constructor(
 
     fun hasBiometricKey(): Boolean = vaultRepo.hasBiometricKey(volumeId)
 
+    fun createBiometricUnwrapCipher(): Result<javax.crypto.Cipher> =
+        vaultRepo.createBiometricUnwrapCipher()
+
+    fun reportError(message: String) {
+        _error.value = message
+    }
+
     fun unlockVault(passphrase: String, rememberBiometric: Boolean = false) {
         viewModelScope.launch {
             _isLoading.value = true
@@ -126,15 +133,19 @@ class FileBrowserViewModel @Inject constructor(
         }
     }
 
-    fun unlockBiometrically() {
+    fun unlockBiometrically(
+        authenticatedCipher: javax.crypto.Cipher,
+        onSuccess: () -> Unit = {}
+    ) {
         viewModelScope.launch {
             _isLoading.value = true
             _error.value = null
-            val res = vaultRepo.unlockVolumeBiometrically(volumeId)
+            val res = vaultRepo.unlockVolumeBiometrically(volumeId, authenticatedCipher)
             _isLoading.value = false
             res.onSuccess {
                 _isUnlocked.value = true
                 loadItems()
+                onSuccess()
             }.onFailure { err ->
                 _error.value = err.message ?: "Biometric unlock failed"
             }

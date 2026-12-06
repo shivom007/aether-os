@@ -374,7 +374,7 @@ fn parse_mp4_trak(file: &mut File, start: u64, limit: u64) -> Option<MediaTrack>
 }
 
 fn probe_with_ffprobe(path: &Path) -> Option<MediaMetadata> {
-    let mut cmd = std::process::Command::new("ffprobe");
+    let mut cmd = crate::bin_resolve::trusted_command("ffprobe")?;
     cmd.args([
         "-v",
         "quiet",

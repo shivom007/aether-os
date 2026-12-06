@@ -19,6 +19,7 @@ aether-sync.workspace = true
 aether-ui.workspace = true
 aether-vfs.workspace = true
 axum.workspace = true
+aether-crypto.workspace = true
 base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true

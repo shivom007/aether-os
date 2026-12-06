@@ -229,37 +229,63 @@ impl AetherVfs {
             return Err(VfsError::NotDirectory(parent_path));
         }
 
-        // Write-back stage encrypted on local SSD first.
+        let mime = guess_mime_from_name(file_name);
+        let chunk_size = self
+            .engine
+            .chunk_size_for_upload(&self.volume_id, mime, plaintext.len() as u64, None)
+            .await?;
+
+        // Write-back stage encrypted chunk-by-chunk on local SSD first so upload streams one
+        // decrypted chunk at a time without duplicating the entire plaintext buffer in RAM.
         let sid = StagingId::new();
-        self.staging.write_all(sid, plaintext)?;
-        let staged_res = self.staging.read_all(sid);
-        self.staging.discard(sid);
-        let staged_plain = staged_res?;
+        self.staging
+            .begin_chunked(sid, usize::try_from(chunk_size).unwrap_or(4 * 1024 * 1024))?;
+        if let Err(err) = self
+            .staging
+            .append_chunk(sid, plaintext)
+            .and_then(|()| self.staging.finish_chunked(sid))
+        {
+            self.staging.discard(sid);
+            return Err(err);
+        }
 
         // Overwrite existing file cleanly if already present.
         if let Ok(existing) = self.resolve_path(path).await {
             if existing.kind == VfsNodeKind::Directory {
+                self.staging.discard(sid);
                 return Err(VfsError::IsDirectory(path.to_owned()));
             }
             if let Some(old_id) = existing.db_id {
                 self.open_streams.lock().await.remove(&old_id);
-                let _ = self.engine.delete_file(old_id).await?;
+                let _ = self.engine.delete_file(old_id).await;
             }
         }
 
-        let mime = guess_mime_from_name(file_name);
-        let uploaded = self
+        let staging_arc = Arc::clone(&self.staging);
+        let total_size = plaintext.len() as u64;
+        let opts = UploadOptions {
+            chunk_size_override: Some(chunk_size),
+            ..UploadOptions::default()
+        };
+        let upload_res = self
             .engine
-            .upload_bytes(
+            .upload_from_chunk_reader(
                 &self.volume_id,
                 parent_attr.db_id,
                 file_name,
                 mime,
-                staged_plain,
-                UploadOptions::default(),
+                total_size,
+                opts,
+                move |idx| {
+                    staging_arc
+                        .read_chunk(sid, idx)
+                        .map_err(|e| aether_engine::EngineError::InvalidInput(e.to_string()))
+                },
                 CancellationToken::new(),
             )
-            .await?;
+            .await;
+        self.staging.discard(sid);
+        let uploaded = upload_res?;
 
         self.open_streams.lock().await.remove(&uploaded.id);
         let _ = self

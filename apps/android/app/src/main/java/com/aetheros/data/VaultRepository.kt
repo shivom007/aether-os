@@ -162,6 +162,22 @@ class VaultRepository @Inject constructor(
         publishMobilePeerHost()
     }
 
+    suspend fun setMobilePeerServerEnabled(enabled: Boolean, allowLan: Boolean = false) =
+        withContext(Dispatchers.IO) {
+            ensureInitialized()
+            if (initialized) {
+                AetherNativeBridge.nativeSetMobilePeerServerEnabled(enabled, allowLan)
+            }
+        }
+
+    fun disableMobilePeerServerNow() {
+        if (initialized) {
+            runCatching {
+                AetherNativeBridge.nativeSetMobilePeerServerEnabled(false, false)
+            }
+        }
+    }
+
     suspend fun refreshDesktopStatus(): DesktopStatus = withContext(Dispatchers.IO) {
         ensureInitialized()
         val st = AetherEngineJson.parseResult<DesktopStatus>(
@@ -268,10 +284,18 @@ class VaultRepository @Inject constructor(
         res
     }
 
-    suspend fun unlockVolumeBiometrically(volumeId: String): Result<Boolean> = withContext(Dispatchers.IO) {
+    fun createBiometricUnwrapCipher(): Result<javax.crypto.Cipher> =
+        biometricKeyStore.createUnwrapCipher()
+
+    suspend fun unlockVolumeBiometrically(
+        volumeId: String,
+        authenticatedCipher: javax.crypto.Cipher
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
         ensureInitialized()
-        val rawKey = biometricKeyStore.loadVolumeKey(volumeId)
-            ?: return@withContext Result.failure(IllegalStateException("No saved biometric key for this vault"))
+        val rawKey = biometricKeyStore.unwrapVolumeKey(volumeId, authenticatedCipher)
+            ?: return@withContext Result.failure(
+                IllegalStateException("No hardware-bound biometric key for this vault")
+            )
         return@withContext try {
             val res = AetherEngineJson.parseResult<Boolean>(
                 AetherNativeBridge.nativeUnlockVolumeWithKey(volumeId, rawKey)
@@ -326,6 +350,16 @@ class VaultRepository @Inject constructor(
         AetherDocumentsProvider.notifyRootsChanged(context)
         reloadAllLocal()
         res
+    }
+
+    suspend fun lockAllIfInitialized() {
+        if (!initialized) return
+        withContext(Dispatchers.IO) {
+            runCatching { AetherNativeBridge.nativeLockAll() }
+            safMountStore.unmountAll()
+            AetherDocumentsProvider.notifyRootsChanged(context)
+            reloadAllLocal()
+        }
     }
 
     suspend fun deleteVolume(volumeId: String): Result<Boolean> = withContext(Dispatchers.IO) {
@@ -413,10 +447,25 @@ class VaultRepository @Inject constructor(
 
     suspend fun unlinkProvider(providerId: Long): Result<Boolean> = withContext(Dispatchers.IO) {
         ensureInitialized()
+        val beforeVolumeIds = _volumes.value.map { it.id }.toSet()
         val res = AetherEngineJson.parseResult<Boolean>(
             AetherNativeBridge.nativeUnlinkProvider(providerId)
         )
-        if (res.isSuccess) reloadAllLocal()
+        if (res.isSuccess) {
+            reloadAllLocal()
+            val afterVolumeIds = _volumes.value.map { it.id }.toSet()
+            val removedVolumeIds = beforeVolumeIds - afterVolumeIds
+            if (removedVolumeIds.isNotEmpty()) {
+                for (vid in removedVolumeIds) {
+                    biometricKeyStore.deleteVolumeKey(vid)
+                    safMountStore.unmount(vid)
+                    if (cameraBackupPrefs.config.value.targetVolumeId == vid) {
+                        cameraBackupPrefs.setTargetVolumeId(null)
+                    }
+                }
+                AetherDocumentsProvider.notifyRootsChanged(context)
+            }
+        }
         res
     }
 

@@ -2,8 +2,8 @@
 
 use aether_domain::{JobStatus, JobType};
 use iced::widget::{
-    button, column, container, horizontal_space, pick_list, row, scrollable, svg, text_input,
-    toggler,
+    button, checkbox, column, container, horizontal_space, image, pick_list, row, scrollable, svg,
+    text_input, toggler,
 };
 use iced::{Alignment, Color, Element, Length};
 
@@ -724,7 +724,7 @@ pub fn settings_view<'a>(state: &'a AppState) -> Element<'a, Message> {
             )
             .push(
                 row![
-                    text_input("http://100.x.y.z:17443", &state.peer_url_input)
+                    text_input("https://100.x.y.z:17443", &state.peer_url_input)
                         .on_input(Message::PeerUrlInputChanged)
                         .width(Length::Fill)
                         .padding([7, 10])
@@ -739,16 +739,51 @@ pub fn settings_view<'a>(state: &'a AppState) -> Element<'a, Message> {
                 .width(Length::Fill)
                 .spacing(8)
                 .align_y(Alignment::Center),
+            )
+            .push(
+                row![
+                    checkbox(
+                        "Allow already-paired phone to mint sub-pairings",
+                        peer.delegated_pairing_enabled,
+                    )
+                    .font(theme::body_font())
+                    .on_toggle(Message::ToggleDelegatedPairing)
+                    .text_size(theme::scaled(12.0))
+                    .style(theme::checkbox_style),
+                ]
+                .width(Length::Fill)
+                .align_y(Alignment::Center),
             );
 
         if let Some(ref pairing) = peer.active_pairing {
             let mut qr_row = row![].width(Length::Fill).spacing(16).align_y(Alignment::Center);
-            if let Some(ref svg_bytes) = state.pairing_qr_svg {
+            let border_color = p.border;
+            let white_card_style = move |_theme: &iced::Theme| container::Style {
+                background: Some(Color::WHITE.into()),
+                border: iced::Border {
+                    radius: 8.0.into(),
+                    width: 1.0,
+                    color: border_color,
+                },
+                ..Default::default()
+            };
+            if let Some(ref handle) = state.pairing_qr_image {
+                qr_row = qr_row.push(
+                    container(
+                        image(handle.clone())
+                            .width(224)
+                            .height(224)
+                            .filter_method(image::FilterMethod::Nearest),
+                    )
+                    .padding(6)
+                    .style(white_card_style),
+                );
+            } else if let Some(ref svg_bytes) = state.pairing_qr_svg {
                 let handle = svg::Handle::from_memory(svg_bytes.clone());
                 qr_row = qr_row.push(
-                    container(svg(handle).width(168).height(168))
-                        .padding(8)
-                        .style(theme::panel_alt_style),
+                    container(svg(handle).width(224).height(224))
+                        .padding(6)
+                        .style(white_card_style),
                 );
             }
             qr_row = qr_row.push(

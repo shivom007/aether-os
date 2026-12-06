@@ -33,6 +33,8 @@ use uuid::Uuid;
 #[derive(Serialize, Deserialize)]
 struct InstanceInfo {
     port: u16,
+    #[serde(default)]
+    focus_port: Option<u16>,
     secret: String,
 }
 
@@ -63,9 +65,13 @@ struct Args {
     #[arg(long)]
     remote_url: Option<String>,
 
-    /// Bind address for the embedded Tailscale/LAN mobile peer sync server.
+    /// Bind address for the embedded TLS peer sync server (defaults to Tailscale IP or 127.0.0.1).
     #[arg(long)]
     peer_bind: Option<SocketAddr>,
+
+    /// Opt in to binding the peer sync server on all interfaces (`0.0.0.0`) on LANs without Tailscale.
+    #[arg(long, default_value_t = false)]
+    peer_allow_lan: bool,
 
     /// Optional explicit advertised Tailscale or LAN base URL for mobile QR pairing.
     #[arg(long)]
@@ -107,17 +113,19 @@ fn notify_existing_instance(instance_path: &Path) {
     let Ok(info) = serde_json::from_str::<InstanceInfo>(&raw) else {
         return;
     };
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), info.port);
+    let port = info.focus_port.unwrap_or(info.port);
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(800)) {
         let req = format!(
-            "POST /local/focus HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Aether-Focus: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            info.secret
+            "POST /local/focus HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Aether-Focus: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            port, info.secret
         );
         let _ = stream.write_all(req.as_bytes());
     }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    aether_crypto::harden_process_search_path();
     // Prefer discrete GPU (e.g. NVIDIA RTX) over integrated graphics when available.
     if std::env::var_os("WGPU_POWER_PREFERENCE").is_none() {
         std::env::set_var("WGPU_POWER_PREFERENCE", "high");
@@ -130,6 +138,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
     let _ = std::fs::create_dir_all(&db_dir);
+    let _ = aether_crypto::restrict_path_owner_only(&db_dir);
     let lock_path = db_dir.join("aether-desktop.lock");
     let instance_info_path = db_dir.join("desktop-instance.json");
 
@@ -157,6 +166,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let log_dir = args.log_dir.unwrap_or_else(default_log_dir);
     let log_display = log_dir.display().to_string();
     let _ = std::fs::create_dir_all(&log_dir);
+    let _ = aether_crypto::restrict_path_owner_only(&log_dir);
 
     let file_appender = tracing_appender::rolling::daily(&log_dir, "aether-desktop.log");
     let (non_blocking, _log_guard) = tracing_appender::non_blocking(file_appender);
@@ -191,6 +201,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
 
     let engine = rt.block_on(AetherEngine::open(&db_path, secrets))?;
+    let _ = aether_crypto::restrict_path_owner_only(&db_path);
     let shutdown = CancellationToken::new();
 
     let (_worker_handle, _maintenance_handle) = {
@@ -216,12 +227,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mount_manager = Arc::new(MountManager::with_os_drive());
     let staging_dir = default_staging_dir();
+    let _ = std::fs::create_dir_all(&staging_dir);
+    let _ = aether_crypto::restrict_path_owner_only(&staging_dir);
 
     let peer_bind = args.peer_bind.unwrap_or_else(|| {
-        SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            peer_server::DEFAULT_PEER_PORT,
-        )
+        let ip = if args.peer_allow_lan {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else if let Some(ts_ip) = peer_server::detect_tailscale_ipv4() {
+            IpAddr::V4(ts_ip)
+        } else {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        };
+        SocketAddr::new(ip, peer_server::DEFAULT_PEER_PORT)
     });
     let peer_server = match rt.block_on(peer_server::PeerServerHandle::start(
         engine.clone(),
@@ -260,12 +277,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         ps.enable_local_focus(secret.clone(), evt_tx.clone());
         if !args.allow_multiple {
+            let focus_port = ps.focus_port();
             let info = InstanceInfo {
-                port: ps.listen_port(),
+                port: focus_port,
+                focus_port: Some(focus_port),
                 secret,
             };
             if let Ok(json) = serde_json::to_vec(&info) {
-                let _ = std::fs::write(&instance_info_path, json);
+                if std::fs::write(&instance_info_path, json).is_ok() {
+                    let _ = aether_crypto::restrict_path_owner_only(&instance_info_path);
+                }
             }
         }
     }

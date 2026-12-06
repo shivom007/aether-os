@@ -824,3 +824,168 @@ async fn recovery_kit_offline_pins_and_storage_migration_roundtrip() {
     engine.unpin_file_offline(uploaded.id).await.unwrap();
     assert!(engine.list_pinned_file_ids().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn open_skips_legacy_cleartext_remote_peer_without_bricking_valid_providers() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("legacy_peer.db");
+    let local_dir = dir.path().join("local");
+
+    let engine = AetherEngine::open(&db_path, secrets()).await.unwrap();
+    let local = engine
+        .add_provider(
+            ProviderKind::Local,
+            "local-ok",
+            &ProviderConfig::Local {
+                root_dir: local_dir,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Runtime add_provider still fails closed on remote cleartext HTTP endpoints.
+    let cleartext_cfg = ProviderConfig::RemotePeer {
+        base_url: "http://100.118.0.90:17443".to_owned(),
+        remote_provider_id: 1,
+        auth_token: "legacy-token".to_owned(),
+        cert_sha256: None,
+        wire_key_b64: None,
+    };
+    assert!(
+        engine
+            .add_provider(ProviderKind::Peer, "legacy-http-peer", &cleartext_cfg)
+            .await
+            .is_err(),
+        "adding a new cleartext remote peer must remain forbidden"
+    );
+
+    // Simulate an existing pre-hardening SQLite row containing a cleartext HTTP RemotePeer.
+    let legacy_json = serde_json::to_vec(&cleartext_cfg).unwrap();
+    let legacy_row = engine
+        .store()
+        .create_provider(ProviderKind::Peer, "legacy-http-peer", &legacy_json)
+        .await
+        .unwrap();
+    drop(engine);
+
+    // Reopening the database must succeed for valid providers while keeping the cleartext peer unloaded.
+    let reopened = AetherEngine::open(&db_path, secrets()).await.unwrap();
+    assert!(reopened.resolve_provider(local.id).is_some());
+    assert!(
+        reopened.resolve_provider(legacy_row.id).is_none(),
+        "cleartext remote peer must never be hydrated into active runtime routing"
+    );
+    let health = reopened.check_all_providers_health().await.unwrap();
+    assert_eq!(health.len(), 2);
+}
+
+#[tokio::test]
+async fn unlink_provider_removes_target_vault_without_deleting_blobs_and_allows_relink() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("relink.db");
+    let local_dir = dir.path().join("local_store");
+    let sec = secrets();
+    let engine = AetherEngine::open(&db_path, sec.clone()).await.unwrap();
+
+    let prov1 = engine
+        .add_provider(
+            ProviderKind::Local,
+            "Local Folder",
+            &ProviderConfig::Local {
+                root_dir: local_dir.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let pass = SecretString::from("unlink-relink-pass".to_owned());
+    let vol1 = engine
+        .create_volume(
+            "Work",
+            "",
+            VolumeKind::Enterprise,
+            Some(prov1.id),
+            1,
+            0,
+            &pass,
+        )
+        .await
+        .unwrap();
+
+    let src = dir.path().join("doc.txt");
+    tokio::fs::write(&src, b"preserved ciphertext on storage")
+        .await
+        .unwrap();
+    let _file = engine
+        .upload_file(
+            &vol1.id,
+            None,
+            &src,
+            "text/plain",
+            UploadOptions {
+                skip_media_probe: true,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let shards_before = std::fs::read_dir(&local_dir).unwrap().count();
+    assert!(shards_before >= 1);
+
+    // Unlink must remove vol1 locally (and lock/clear keys) WITHOUT deleting shards on storage.
+    let removed = engine.unlink_provider(prov1.id).await.unwrap();
+    assert_eq!(removed, vec![vol1.id.clone()]);
+    assert!(!engine.is_volume_unlocked(&vol1.id));
+    assert!(engine.store().list_volumes().await.unwrap().is_empty());
+    assert!(engine.store().list_providers().await.unwrap().is_empty());
+    assert_eq!(std::fs::read_dir(&local_dir).unwrap().count(), shards_before);
+
+    // Re-link the provider and create a vault again; uploads and downloads must work cleanly.
+    let prov2 = engine
+        .add_provider(
+            ProviderKind::Local,
+            "Local Folder",
+            &ProviderConfig::Local {
+                root_dir: local_dir.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let vol2 = engine
+        .create_volume(
+            "Work",
+            "",
+            VolumeKind::Enterprise,
+            Some(prov2.id),
+            1,
+            0,
+            &pass,
+        )
+        .await
+        .unwrap();
+    let uploaded2 = engine
+        .upload_file(
+            &vol2.id,
+            None,
+            &src,
+            "text/plain",
+            UploadOptions {
+                skip_media_probe: true,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let out = dir.path().join("restored.txt");
+    engine
+        .download_file(uploaded2.id, &out, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::fs::read(&out).await.unwrap(),
+        b"preserved ciphertext on storage"
+    );
+}

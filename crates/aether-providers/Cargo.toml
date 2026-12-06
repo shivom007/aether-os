@@ -21,6 +21,9 @@ hkdf.workspace = true
 object_store.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+ring.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -33,3 +36,4 @@ zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio-rustls.workspace = true

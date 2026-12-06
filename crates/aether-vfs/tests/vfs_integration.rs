@@ -338,6 +338,29 @@ async fn webdav_windows_compatibility_discovery_chunked_put_and_proppatch() {
     assert!(get_hdr.starts_with("HTTP/1.1 200 OK"));
     assert_eq!(get_body, b"Hello World!");
 
+    // 7. DNS rebinding (`Host: evil.com`) must be blocked with 403 Forbidden
+    let port_str = addr.split(':').nth(1).unwrap();
+    let (rebind_hdr, _) = send_raw_http(
+        addr,
+        format!(
+            "GET /{token_prefix}/chunked.txt HTTP/1.1\r\nHost: evil.com:{port_str}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(rebind_hdr.starts_with("HTTP/1.1 403 Forbidden"));
+
+    // 8. Windows WebClient `127.0.0.1@port` Host format stays compatible
+    let (wc_hdr, _) = send_raw_http(
+        addr,
+        format!(
+            "OPTIONS / HTTP/1.1\r\nHost: 127.0.0.1@{port_str}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(wc_hdr.starts_with("HTTP/1.1 200 OK"));
+
     mgr.unmount_all().await;
 }
 

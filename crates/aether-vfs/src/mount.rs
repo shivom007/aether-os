@@ -260,16 +260,28 @@ fn run_net_use(args: &[&str]) -> std::io::Result<std::process::Output> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    std::process::Command::new("net")
-        .args(args)
+    let net_exe = aether_crypto::windows_system_directory()
+        .map(|d| d.join("net.exe"))
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "System32 not found"))?;
+    let mut cmd = std::process::Command::new(net_exe);
+    if let Some(sys32) = aether_crypto::windows_system_directory() {
+        cmd.current_dir(sys32);
+    }
+    cmd.args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
 }
 
 #[cfg(target_os = "windows")]
 fn attach_os_drive_sync(endpoint_url: &str) -> Result<Option<String>, String> {
-    // Prefer UNC WebClient path (`\\127.0.0.1@port\DavWWWRoot\token`), which triggers Windows
-    // WebClient even if not yet started, then fall back to the HTTP URL.
+    // Prefer UNC WebClient path (`\\127.0.0.1@port\DavWWWRoot\token`) via Win32 WNetUseConnectionW
+    // so bearer tokens never appear on child process command lines.
+    if let Some(unc) = windows_unc_from_endpoint(endpoint_url) {
+        if let Ok(Some(drive)) = aether_crypto::windows_wnet_connect(&unc) {
+            return Ok(Some(drive));
+        }
+    }
+
     let mut candidates = Vec::new();
     if let Some(unc) = windows_unc_from_endpoint(endpoint_url) {
         candidates.push(unc);
@@ -305,7 +317,9 @@ fn attach_os_drive_sync(endpoint_url: &str) -> Result<Option<String>, String> {
 
 #[cfg(target_os = "windows")]
 fn detach_os_drive_sync(drive_letter: &str) {
-    let _ = run_net_use(&["use", drive_letter, "/delete", "/y"]);
+    if aether_crypto::windows_wnet_disconnect(drive_letter).is_err() {
+        let _ = run_net_use(&["use", drive_letter, "/delete", "/y"]);
+    }
 }
 
 #[cfg(not(target_os = "windows"))]

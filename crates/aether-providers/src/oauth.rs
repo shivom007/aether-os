@@ -101,50 +101,97 @@ pub async fn start_pkce_loopback(
 
     let expected_state = pkce.state.clone();
     let wait_for_code = Box::pin(async move {
-        let (mut socket, _) = listener.accept().await?;
-        let mut buf = vec![0u8; 8192];
-        let n = socket.read(&mut buf).await?;
-        let req_text = String::from_utf8_lossy(&buf[..n]);
-        let request_line = req_text.lines().next().unwrap_or_default();
-        let target = request_line.split_whitespace().nth(1).unwrap_or_default();
-        let query = target.split_once('?').map(|(_, q)| q).unwrap_or_default();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+        loop {
+            let accept_res = tokio::time::timeout_at(deadline, listener.accept())
+                .await
+                .map_err(|_| ProviderError::Auth("OAuth callback timed out after 5 minutes".into()))?;
+            let (mut socket, _) = accept_res?;
+            let mut buf = vec![0u8; 8192];
+            let n = match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                socket.read(&mut buf),
+            )
+            .await
+            {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => continue,
+            };
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+            let mut lines = req_text.lines();
+            let request_line = lines.next().unwrap_or_default();
+            let mut req_parts = request_line.split_whitespace();
+            let method = req_parts.next().unwrap_or_default();
+            let target = req_parts.next().unwrap_or_default();
+            let path_only = target.split('?').next().unwrap_or(target);
 
-        let mut code = None;
-        let mut state = None;
-        let mut error = None;
-        for pair in query.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                let decoded = urlencoding::decode(v).map(|c| c.into_owned()).unwrap_or_default();
-                match k {
-                    "code" => code = Some(decoded),
-                    "state" => state = Some(decoded),
-                    "error" => error = Some(decoded),
-                    _ => {}
+            // Validate Host header against loopback to prevent DNS rebinding.
+            let host_valid = lines
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("host") {
+                        Some(v.trim().to_ascii_lowercase())
+                    } else {
+                        None
+                    }
+                })
+                .is_none_or(|h| h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}"));
+
+            if !host_valid {
+                let _ = socket
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                let _ = socket.shutdown().await;
+                continue;
+            }
+
+            if method != "GET" || path_only != "/callback" {
+                let _ = socket
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                let _ = socket.shutdown().await;
+                continue;
+            }
+
+            let query = target.split_once('?').map(|(_, q)| q).unwrap_or_default();
+
+            let mut code = None;
+            let mut state = None;
+            let mut error = None;
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    let decoded = urlencoding::decode(v).map(|c| c.into_owned()).unwrap_or_default();
+                    match k {
+                        "code" => code = Some(decoded),
+                        "state" => state = Some(decoded),
+                        "error" => error = Some(decoded),
+                        _ => {}
+                    }
                 }
             }
-        }
 
-        let valid = state.as_deref() == Some(expected_state.as_str()) && code.is_some();
-        let html = if valid {
-            "<html><body><h2>Aether-OS authorization complete.</h2><p>You may close this tab.</p></body></html>"
-        } else {
-            "<html><body><h2>Aether-OS authorization failed.</h2></body></html>"
-        };
-        let http_resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            html.len(),
-            html
-        );
-        let _ = socket.write_all(http_resp.as_bytes()).await;
-        let _ = socket.shutdown().await;
+            let valid = state.as_deref() == Some(expected_state.as_str()) && code.is_some();
+            let html = if valid {
+                "<html><body><h2>Aether-OS authorization complete.</h2><p>You may close this tab.</p></body></html>"
+            } else {
+                "<html><body><h2>Aether-OS authorization failed.</h2></body></html>"
+            };
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                html.len(),
+                html
+            );
+            let _ = socket.write_all(http_resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
 
-        if let Some(err_msg) = error {
-            return Err(ProviderError::Auth(format!("OAuth error: {err_msg}")));
+            if let Some(err_msg) = error {
+                return Err(ProviderError::Auth(format!("OAuth error: {err_msg}")));
+            }
+            if state.as_deref() != Some(expected_state.as_str()) {
+                return Err(ProviderError::Auth("OAuth state mismatch".into()));
+            }
+            return code.ok_or_else(|| ProviderError::Auth("OAuth callback missing code".into()));
         }
-        if state.as_deref() != Some(expected_state.as_str()) {
-            return Err(ProviderError::Auth("OAuth state mismatch".into()));
-        }
-        code.ok_or_else(|| ProviderError::Auth("OAuth callback missing code".into()))
     });
 
     Ok(OAuthFlowHandle {
@@ -190,7 +237,11 @@ pub async fn exchange_oauth_code(
         form.push(("client_secret", secret));
     }
 
-    let resp = reqwest::Client::new()
+    let resp = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| ProviderError::Network(e.to_string()))?
         .post(token_url)
         .form(&form)
         .send()

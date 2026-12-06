@@ -14,6 +14,7 @@ pub mod oauth;
 pub mod remote_peer;
 pub mod resilience;
 pub mod s3;
+pub mod tls;
 
 use std::ops::Range;
 use std::path::PathBuf;
@@ -29,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 pub use dropbox::DropboxProvider;
 pub use gdrive::GoogleDriveProvider;
-pub use local::LocalFsProvider;
+pub use local::{validate_shard_name, LocalFsProvider};
 pub use oauth::{
     exchange_oauth_code, start_pkce_loopback, OAuthFlowHandle, OAuthProviderKind, PkceChallenge,
 };
@@ -39,6 +40,10 @@ pub use remote_peer::{
 };
 pub use resilience::ManagedProvider;
 pub use s3::S3Provider;
+pub use tls::{
+    build_peer_http_client, build_pinned_tls_client_config, is_loopback_endpoint_url,
+    validate_endpoint_url, PeerTlsIdentity,
+};
 
 /// Streaming payload of shard byte chunks.
 pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, ProviderError>> + Send>>;
@@ -257,12 +262,18 @@ pub enum ProviderConfig {
     },
     /// Paired desktop/Tailscale peer storage adapter.
     RemotePeer {
-        /// Base URL of the paired desktop (e.g. `http://100.x.y.z:17443`).
+        /// Base URL of the paired peer (e.g. `https://100.x.y.z:17443`).
         base_url: String,
-        /// Local provider row id on the paired desktop.
+        /// Local provider row id on the paired peer.
         remote_provider_id: i64,
         /// Paired device bearer token.
         auth_token: String,
+        /// Pinned SHA-256 fingerprint (base64url) of the peer TLS certificate.
+        #[serde(default)]
+        cert_sha256: Option<String>,
+        /// Dedicated transport encryption key separate from `auth_token`.
+        #[serde(default)]
+        wire_key_b64: Option<String>,
     },
 }
 
@@ -326,10 +337,14 @@ pub fn build_provider(
             base_url,
             remote_provider_id,
             auth_token,
-        } => Ok(Arc::new(RemotePeerProvider::new(
+            cert_sha256,
+            wire_key_b64,
+        } => Ok(Arc::new(RemotePeerProvider::new_with_security(
             base_url,
             remote_provider_id,
             auth_token,
+            cert_sha256,
+            wire_key_b64,
         )?)),
     }
 }

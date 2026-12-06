@@ -92,6 +92,7 @@ class SettingsViewModel @Inject constructor(
                 _syncMessage.value = "Paired with ${pr.desktopName} (${pr.providersSynced} providers, ${pr.volumesSynced} vaults)"
                 onPaired()
             }.onFailure { err ->
+                android.util.Log.w("AetherSettings", "Desktop QR pairing failed: ${err.message}", err)
                 _syncError.value = err.message ?: "Pairing failed"
             }
         }

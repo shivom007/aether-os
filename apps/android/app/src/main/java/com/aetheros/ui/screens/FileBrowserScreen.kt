@@ -193,16 +193,22 @@ fun FileBrowserScreen(
             errorMessage = error,
             hasBiometricKey = hasBio,
             onBiometricUnlock = {
-                BiometricAuthHelper.authenticate(
-                    context = context,
-                    title = "Unlock \"$vaultName\"",
-                    subtitle = "Confirm biometrics or device PIN to unlock vault",
-                    onSuccess = {
-                        viewModel.unlockBiometrically()
-                        showUnlockDialog = false
-                    },
-                    onError = {}
-                )
+                viewModel.createBiometricUnwrapCipher().onSuccess { cipher ->
+                    BiometricAuthHelper.authenticateWithCipher(
+                        context = context,
+                        title = "Unlock \"$vaultName\"",
+                        subtitle = "Confirm Class 3 biometrics to unwrap vault key",
+                        cipher = cipher,
+                        onSuccess = { authedCipher ->
+                            viewModel.unlockBiometrically(authedCipher) {
+                                showUnlockDialog = false
+                            }
+                        },
+                        onError = { msg -> viewModel.reportError(msg) }
+                    )
+                }.onFailure { err ->
+                    viewModel.reportError(err.message ?: "Biometric key unavailable")
+                }
             },
             onConfirmWithRemember = { pass, rememberBio ->
                 viewModel.unlockVault(pass, rememberBio)

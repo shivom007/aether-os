@@ -67,8 +67,8 @@ pub use contract::{
 pub use download::download_file_pipeline;
 pub use hedged_fetch::{fetch_minimum_shards, HedgedFetchResult};
 pub use upload::{
-    compute_file_fingerprint, select_chunk_size, upload_bytes_pipeline, upload_file_pipeline,
-    UploadOptions,
+    compute_file_fingerprint, select_chunk_size, upload_bytes_pipeline, upload_chunked_pipeline,
+    upload_file_pipeline, UploadOptions,
 };
 pub use worker::JobRunner;
 
@@ -257,14 +257,50 @@ impl AetherEngine {
     }
 
     /// Reload and instantiate [`ManagedProvider`] wrappers for all persisted providers.
+    ///
+    /// Legacy or invalid persisted entries (for example pre-TLS `http://` remote peers) are
+    /// logged and skipped rather than loaded into runtime routing or aborting startup.
     pub async fn reload_providers(&self) -> Result<(), EngineError> {
         let rows = self.store.list_providers().await?;
         let mut map: HashMap<i64, Arc<dyn StorageProvider>> = HashMap::new();
         for row in rows {
-            let (_, cfg_bytes) = self.store.get_provider_with_config(row.id).await?;
-            let cfg: ProviderConfig = serde_json::from_slice(&cfg_bytes)?;
+            let (_, cfg_bytes) = match self.store.get_provider_with_config(row.id).await {
+                Ok(pair) => pair,
+                Err(err) => {
+                    tracing::warn!(
+                        provider_id = row.id,
+                        display_name = %row.display_name,
+                        error = %err,
+                        "Skipping persisted provider whose config could not be loaded or decrypted"
+                    );
+                    continue;
+                }
+            };
+            let cfg: ProviderConfig = match serde_json::from_slice(&cfg_bytes) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    tracing::warn!(
+                        provider_id = row.id,
+                        display_name = %row.display_name,
+                        error = %err,
+                        "Skipping persisted provider with invalid JSON configuration"
+                    );
+                    continue;
+                }
+            };
             let hook = async_trait_hook::make_hook(self.store.clone(), row.id);
-            let inner = build_provider(cfg, Some(hook))?;
+            let inner = match build_provider(cfg, Some(hook)) {
+                Ok(inner) => inner,
+                Err(err) => {
+                    tracing::warn!(
+                        provider_id = row.id,
+                        display_name = %row.display_name,
+                        error = %err,
+                        "Skipping persisted provider blocked by configuration or security validation"
+                    );
+                    continue;
+                }
+            };
             let managed: Arc<dyn StorageProvider> = Arc::new(ManagedProvider::new(inner));
             map.insert(row.id, managed);
         }
@@ -300,6 +336,7 @@ impl AetherEngine {
         display_name: &str,
         config: &ProviderConfig,
     ) -> Result<UserProvider, EngineError> {
+        let _ = build_provider(config.clone(), None)?;
         let json = serde_json::to_vec(config)?;
         let row = self
             .store
@@ -531,13 +568,22 @@ impl AetherEngine {
         Ok(self.store.delete_folder(folder_id).await?)
     }
 
-    /// Unlink a storage provider from the catalog and runtime registry.
-    pub async fn unlink_provider(&self, provider_id: i64) -> Result<(), EngineError> {
-        self.store.delete_provider(provider_id).await?;
+    /// Unlink a storage provider from the local catalog and runtime registry.
+    ///
+    /// Corresponding vaults (`target_provider_id == provider_id`) are removed from the local
+    /// catalog without deleting remote storage blobs or emitting sync tombstones, and their
+    /// runtime keys and keychain entries are cleared. Returns the removed volume ids so callers
+    /// can unmount any active virtual drives.
+    pub async fn unlink_provider(&self, provider_id: i64) -> Result<Vec<VolumeId>, EngineError> {
+        let removed_volumes = self.store.delete_provider(provider_id).await?;
         if let Ok(mut guard) = self.providers.write() {
             guard.remove(&provider_id);
         }
-        Ok(())
+        for vid in &removed_volumes {
+            self.lock_volume(vid);
+            let _ = self.forget_volume_key(vid);
+        }
+        Ok(removed_volumes)
     }
 
     /// Lock a single volume (drops and zeroizes its key, and purges encrypted SSD media cache).
@@ -872,6 +918,119 @@ impl AetherEngine {
             options,
             &provider_ids,
             |pid| self.resolve_provider(pid),
+            |done, total| {
+                transfers_tx.send_modify(|map| {
+                    map.insert(
+                        transfer_id,
+                        TransferSnapshot {
+                            transfer_id,
+                            volume_id: vol_id_clone.clone(),
+                            name: name_owned.clone(),
+                            kind: TransferKind::Upload,
+                            stage: if done >= total {
+                                TransferStage::Complete
+                            } else {
+                                TransferStage::Transferring
+                            },
+                            total_bytes: total,
+                            completed_bytes: done,
+                            error: None,
+                        },
+                    );
+                });
+            },
+            cancel,
+        )
+        .await;
+
+        if let Err(ref e) = res {
+            self.transfers_tx.send_modify(|map| {
+                map.insert(
+                    transfer_id,
+                    TransferSnapshot {
+                        transfer_id,
+                        volume_id: volume_id.clone(),
+                        name: file_name.to_owned(),
+                        kind: TransferKind::Upload,
+                        stage: if matches!(e, EngineError::Cancelled) {
+                            TransferStage::Cancelled
+                        } else {
+                            TransferStage::Error
+                        },
+                        total_bytes: 0,
+                        completed_bytes: 0,
+                        error: Some(e.to_string()),
+                    },
+                );
+            });
+        }
+        res
+    }
+
+    /// Compute the chunk size the engine will use for uploading `mime_type` / `file_size` to `volume_id`.
+    pub async fn chunk_size_for_upload(
+        &self,
+        volume_id: &VolumeId,
+        mime_type: &str,
+        file_size_hint: u64,
+        chunk_size_override: Option<u64>,
+    ) -> Result<u64, EngineError> {
+        let vol = self.store.get_volume(volume_id).await?;
+        let target = vol.target_provider_id.and_then(|pid| self.resolve_provider(pid));
+        Ok(select_chunk_size(
+            &vol,
+            mime_type,
+            file_size_hint,
+            target.as_ref(),
+            chunk_size_override,
+        ))
+    }
+
+    /// Stream an upload chunk-by-chunk from an external reader (such as encrypted write staging
+    /// or Android SAF streams) without buffering the full plaintext file in RAM or flash.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_from_chunk_reader<C>(
+        &self,
+        volume_id: &VolumeId,
+        folder_id: Option<i64>,
+        file_name: &str,
+        mime_type: &str,
+        file_size: u64,
+        options: UploadOptions,
+        read_chunk: C,
+        cancel: CancellationToken,
+    ) -> Result<File, EngineError>
+    where
+        C: Fn(u32) -> Result<Zeroizing<Vec<u8>>, EngineError> + Send + Sync + 'static,
+    {
+        let vol = self.store.get_volume(volume_id).await?;
+        let unlocked = self.get_unlocked_key(volume_id)?;
+        let provider_ids: Vec<i64> = self
+            .store
+            .list_providers()
+            .await?
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+
+        let transfer_id = Uuid::new_v4();
+        let transfers_tx = self.transfers_tx.clone();
+        let vol_id_clone = volume_id.clone();
+        let name_owned = file_name.to_owned();
+
+        let res = upload_chunked_pipeline(
+            &self.store,
+            &self.compute,
+            &vol,
+            &unlocked,
+            folder_id,
+            file_name,
+            mime_type,
+            file_size,
+            options,
+            &provider_ids,
+            |pid| self.resolve_provider(pid),
+            move |chunk_index, _chunk_size, _total_bytes| read_chunk(chunk_index),
             |done, total| {
                 transfers_tx.send_modify(|map| {
                     map.insert(

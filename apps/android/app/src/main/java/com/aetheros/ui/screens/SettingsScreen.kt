@@ -4,12 +4,14 @@ import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.os.Build
 import android.provider.MediaStore
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -39,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.aetheros.nativebridge.BiometricAuthHelper
 import com.aetheros.sync.CameraBackupWorker
+import com.aetheros.ui.PortraitCaptureActivity
 import com.aetheros.ui.components.CloudyCard
 import com.aetheros.ui.components.StatusDot
 import com.aetheros.ui.theme.AccentPreset
@@ -106,13 +109,39 @@ fun SettingsScreen(
         viewModel.togglePeerHostService(context, true)
     }
 
+    var pairingScannerError by remember { mutableStateOf<String?>(null) }
+
     val qrLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
         val contents = result.contents
         if (!contents.isNullOrBlank()) {
+            pairingScannerError = null
             pairingInput = contents
             viewModel.pairWithDesktop(contents) {
                 pairingInput = ""
             }
+        }
+    }
+
+    fun startPortraitQrScan() {
+        val opts = ScanOptions().apply {
+            setCaptureActivity(PortraitCaptureActivity::class.java)
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("Scan the pairing QR in Aether Desktop Settings")
+            setBeepEnabled(false)
+            setOrientationLocked(true)
+            setBarcodeImageEnabled(false)
+        }
+        qrLauncher.launch(opts)
+    }
+
+    val cameraPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            pairingScannerError = null
+            startPortraitQrScan()
+        } else {
+            pairingScannerError = "Camera permission is required to scan the Desktop QR code."
         }
     }
 
@@ -211,13 +240,15 @@ fun SettingsScreen(
                     } else {
                         Button(
                             onClick = {
-                                val opts = ScanOptions().apply {
-                                    setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                                    setPrompt("Scan the pairing QR in Aether Desktop Settings")
-                                    setBeepEnabled(false)
-                                    setOrientationLocked(false)
+                                val hasCam = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.CAMERA
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (hasCam) {
+                                    startPortraitQrScan()
+                                } else {
+                                    cameraPermLauncher.launch(Manifest.permission.CAMERA)
                                 }
-                                qrLauncher.launch(opts)
                             },
                             enabled = !syncBusy,
                             modifier = Modifier.fillMaxWidth(),
@@ -259,8 +290,21 @@ fun SettingsScreen(
                     if (!syncMessage.isNullOrBlank()) {
                         Text(syncMessage ?: "", style = MaterialTheme.typography.bodySmall, color = palette.accentText)
                     }
-                    if (!syncError.isNullOrBlank()) {
-                        Text(syncError ?: "", style = MaterialTheme.typography.bodySmall, color = palette.danger)
+                    val visibleError = syncError ?: pairingScannerError
+                    if (!visibleError.isNullOrBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(palette.cornerControl),
+                            color = palette.danger.copy(alpha = 0.12f),
+                            border = BorderStroke(1.dp, palette.danger),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = visibleError,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.danger,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
                     }
 
                     HorizontalDivider(color = palette.divider)

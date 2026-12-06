@@ -830,7 +830,9 @@ fn configure_background_stdio(cmd: &mut std::process::Command) {
 fn preferred_video_hwaccel() -> &'static str {
     static HWACCEL: OnceLock<&'static str> = OnceLock::new();
     HWACCEL.get_or_init(|| {
-        let mut smi = std::process::Command::new("nvidia-smi");
+        let Some(mut smi) = crate::bin_resolve::trusted_command("nvidia-smi") else {
+            return "auto";
+        };
         smi.arg("-L");
         configure_background_stdio(&mut smi);
         let has_nvidia = smi.output().is_ok_and(|o| o.status.success());
@@ -838,7 +840,9 @@ fn preferred_video_hwaccel() -> &'static str {
             return "auto";
         }
 
-        let mut ff = std::process::Command::new("ffmpeg");
+        let Some(mut ff) = crate::bin_resolve::trusted_command("ffmpeg") else {
+            return "auto";
+        };
         ff.args(["-hide_banner", "-hwaccels"]);
         configure_background_stdio(&mut ff);
         let has_cuda = ff.output().is_ok_and(|o| {
@@ -863,7 +867,7 @@ fn spawn_ffmpeg_decoder(
     target_h: u32,
     hwaccel: &str,
 ) -> Option<std::process::Child> {
-    let mut cmd = std::process::Command::new("ffmpeg");
+    let mut cmd = crate::bin_resolve::trusted_command("ffmpeg")?;
     cmd.args([
         "-v",
         "error",
@@ -887,7 +891,7 @@ fn spawn_ffmpeg_decoder(
 }
 
 fn spawn_ffmpeg_audio_decoder(url: &str, seek_secs: f64) -> Option<std::process::Child> {
-    let mut cmd = std::process::Command::new("ffmpeg");
+    let mut cmd = crate::bin_resolve::trusted_command("ffmpeg")?;
     cmd.args([
         "-v",
         "error",
@@ -962,7 +966,9 @@ async fn extract_video_geometry(
 
     let url_c = bridge_url.to_owned();
     tokio::task::spawn_blocking(move || {
-        let mut cmd = std::process::Command::new("ffprobe");
+        let Some(mut cmd) = crate::bin_resolve::trusted_command("ffprobe") else {
+            return (None, None, 24.0, None);
+        };
         cmd.args([
             "-v",
             "quiet",
