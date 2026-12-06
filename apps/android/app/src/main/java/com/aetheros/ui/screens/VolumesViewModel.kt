@@ -24,6 +24,16 @@ class VolumesViewModel @Inject constructor(
     val providers: StateFlow<List<EngineProvider>> = vaultRepo.providers
     val recentFiles: StateFlow<List<EngineFile>> = vaultRepo.recentFiles
     val desktopStatus: StateFlow<DesktopStatus> = vaultRepo.desktopStatus
+    val mountedVolumeIds: StateFlow<Set<String>> = vaultRepo.mountedVolumeIds
+
+    fun toggleVaultMount(vault: EngineVolume) {
+        val nowMounted = vaultRepo.toggleVaultMount(vault.id)
+        _statusBanner.value = if (nowMounted) {
+            "\"${vault.name}\" mounted in Android Files & pickers"
+        } else {
+            "\"${vault.name}\" unmounted from Files"
+        }
+    }
 
     private val _isBusy = MutableStateFlow(false)
     val isBusy: StateFlow<Boolean> = _isBusy

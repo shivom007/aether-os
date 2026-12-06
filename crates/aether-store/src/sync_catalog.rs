@@ -46,6 +46,25 @@ pub struct PeerConfigRecord {
     pub last_sync_at: Option<String>,
 }
 
+/// Portable device roster entry exchanged inside [`CatalogSnapshot`] so all
+/// peers in a mesh see the full paired-device list without sharing bearer tokens.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncPairedDeviceEntry {
+    /// Stable UUID (or `desktop:<name>` identifier) of the paired peer.
+    pub device_id: String,
+    /// Human-readable device label.
+    pub device_name: String,
+    /// RFC 3339 timestamp when first paired.
+    pub created_at: String,
+    /// RFC 3339 timestamp of the last authenticated activity or revocation.
+    pub last_seen_at: Option<String>,
+    /// Whether access has been revoked anywhere in the mesh.
+    pub revoked: bool,
+    /// Provenance label explaining how this device joined the mesh.
+    #[serde(default)]
+    pub paired_via: Option<String>,
+}
+
 /// Portable encrypted-catalog snapshot exchanged between Desktop and Android peers.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CatalogSnapshot {
@@ -61,6 +80,9 @@ pub struct CatalogSnapshot {
     pub files: Vec<SyncFileEntry>,
     /// Deletion tombstones (`volume`, `folder`, `file`).
     pub tombstones: Vec<SyncTombstoneEntry>,
+    /// Paired-device roster synchronized across the mesh (tokens excluded).
+    #[serde(default)]
+    pub paired_devices: Vec<SyncPairedDeviceEntry>,
 }
 
 /// Portable encrypted recovery kit attached to a volume snapshot.
@@ -327,10 +349,13 @@ impl AetherStore {
         &self,
         token_hash: &str,
     ) -> Result<Option<PairedDeviceRecord>, StoreError> {
+        if token_hash.trim().is_empty() || token_hash.starts_with("__roster__:") {
+            return Ok(None);
+        }
         let row = sqlx::query(
             "SELECT device_id, device_name, created_at, last_seen_at, revoked, paired_via
              FROM paired_devices
-             WHERE token_hash = ? AND revoked = 0",
+             WHERE token_hash = ? AND token_hash != '' AND token_hash NOT LIKE '__roster__:%' AND revoked = 0",
         )
         .bind(token_hash)
         .fetch_optional(&self.pool)
@@ -388,7 +413,9 @@ impl AetherStore {
 
     /// Revoke a paired device so future requests using its token are rejected.
     pub async fn revoke_paired_device(&self, device_id: &str) -> Result<(), StoreError> {
-        sqlx::query("UPDATE paired_devices SET revoked = 1 WHERE device_id = ?")
+        let now = now_rfc3339();
+        sqlx::query("UPDATE paired_devices SET revoked = 1, last_seen_at = ? WHERE device_id = ?")
+            .bind(&now)
             .bind(device_id)
             .execute(&self.pool)
             .await?;
@@ -522,12 +549,16 @@ impl AetherStore {
     ) -> Result<i64, StoreError> {
         let sealed = seal_provider_config(self.wrapping_key(), config_json)?;
         let now = now_rfc3339();
-        let existing_id: Option<i64> =
-            sqlx::query_scalar("SELECT id FROM user_providers WHERE sync_key = ?")
-                .bind(sync_key)
-                .fetch_optional(&self.pool)
-                .await?;
-        if let Some(id) = existing_id {
+        let existing: Option<(i64, String)> = sqlx::query_as(
+            "SELECT id, provider_kind FROM user_providers WHERE sync_key = ?",
+        )
+        .bind(sync_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some((id, existing_kind)) = existing {
+            if existing_kind == "local" && kind == ProviderKind::Peer {
+                return Ok(id);
+            }
             sqlx::query(
                 "UPDATE user_providers
                  SET provider_kind = ?, display_name = ?, encrypted_config = ?, updated_at = ?
@@ -747,6 +778,26 @@ impl AetherStore {
             });
         }
 
+        let peer_rows = sqlx::query(
+            "SELECT device_id, device_name, created_at, last_seen_at, revoked, paired_via
+             FROM paired_devices
+             ORDER BY created_at ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut paired_devices = Vec::with_capacity(peer_rows.len());
+        for r in peer_rows {
+            let revoked_int: i64 = r.try_get("revoked")?;
+            paired_devices.push(SyncPairedDeviceEntry {
+                device_id: r.try_get("device_id")?,
+                device_name: r.try_get("device_name")?,
+                created_at: r.try_get("created_at")?,
+                last_seen_at: r.try_get("last_seen_at")?,
+                revoked: revoked_int != 0,
+                paired_via: r.try_get("paired_via").ok().flatten(),
+            });
+        }
+
         Ok(CatalogSnapshot {
             schema_version: 1,
             exported_at: now_rfc3339(),
@@ -754,6 +805,7 @@ impl AetherStore {
             folders,
             files,
             tombstones,
+            paired_devices,
         })
     }
 
@@ -1280,6 +1332,83 @@ impl AetherStore {
                         }
                     }
                 }
+            }
+        }
+
+        // Merge synced paired-device roster entries (without overwriting token_hash).
+        for dev in &snapshot.paired_devices {
+            if dev.device_id.trim().is_empty() {
+                continue;
+            }
+            let existing = sqlx::query(
+                "SELECT device_name, created_at, last_seen_at, revoked, paired_via
+                 FROM paired_devices
+                 WHERE device_id = ?",
+            )
+            .bind(&dev.device_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            if let Some(r) = existing {
+                let cur_created_at: String = r.try_get("created_at")?;
+                let cur_last_seen: Option<String> = r.try_get("last_seen_at").ok().flatten();
+                let cur_revoked: i64 = r.try_get("revoked")?;
+                let cur_paired_via: Option<String> = r.try_get("paired_via").ok().flatten();
+
+                let incoming_ts = dev.last_seen_at.as_deref().unwrap_or(&dev.created_at);
+                let existing_ts = cur_last_seen.as_deref().unwrap_or(&cur_created_at);
+                let incoming_newer = dt_is_newer(incoming_ts, existing_ts);
+                let revoked_tie = incoming_ts == existing_ts && dev.revoked && cur_revoked == 0;
+                let backfill_via = cur_paired_via.is_none() && dev.paired_via.is_some();
+
+                if incoming_newer {
+                    let rev_i64: i64 = if dev.revoked { 1 } else { 0 };
+                    sqlx::query(
+                        "UPDATE paired_devices
+                         SET device_name = ?,
+                             last_seen_at = COALESCE(?, last_seen_at),
+                             revoked = ?,
+                             paired_via = COALESCE(?, paired_via)
+                         WHERE device_id = ?",
+                    )
+                    .bind(&dev.device_name)
+                    .bind(&dev.last_seen_at)
+                    .bind(rev_i64)
+                    .bind(&dev.paired_via)
+                    .bind(&dev.device_id)
+                    .execute(&mut *tx)
+                    .await?;
+                } else if revoked_tie || backfill_via {
+                    let rev_flag: i64 = if revoked_tie { 1 } else { 0 };
+                    sqlx::query(
+                        "UPDATE paired_devices
+                         SET revoked = CASE WHEN ? != 0 THEN 1 ELSE revoked END,
+                             paired_via = COALESCE(paired_via, ?)
+                         WHERE device_id = ?",
+                    )
+                    .bind(rev_flag)
+                    .bind(&dev.paired_via)
+                    .bind(&dev.device_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            } else {
+                let rev_i64: i64 = if dev.revoked { 1 } else { 0 };
+                let roster_sentinel = format!("__roster__:{}", dev.device_id);
+                sqlx::query(
+                    "INSERT INTO paired_devices (
+                        device_id, device_name, token_hash, created_at, last_seen_at, revoked, paired_via
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&dev.device_id)
+                .bind(&dev.device_name)
+                .bind(&roster_sentinel)
+                .bind(&dev.created_at)
+                .bind(&dev.last_seen_at)
+                .bind(rev_i64)
+                .bind(&dev.paired_via)
+                .execute(&mut *tx)
+                .await?;
             }
         }
 

@@ -46,7 +46,7 @@ class BiometricVaultKeyStore @Inject constructor(
     }
 
     var isPeerHostServiceEnabled: Boolean
-        get() = prefs.getBoolean("peer_host_service_enabled", false)
+        get() = prefs.getBoolean("peer_host_service_enabled", true)
         set(value) {
             prefs.edit().putBoolean("peer_host_service_enabled", value).apply()
         }

@@ -1,5 +1,7 @@
 package com.aetheros.ui.screens
 
+import android.content.Intent
+import android.provider.DocumentsContract
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -9,13 +11,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Eject
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.HealthAndSafety
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.*
@@ -30,6 +35,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.navigation.NavController
 import com.aetheros.nativebridge.BiometricAuthHelper
 import com.aetheros.nativebridge.EngineVolume
+import com.aetheros.provider.AetherDocumentsProvider
 import com.aetheros.ui.components.CloudyCard
 import com.aetheros.ui.components.ConfirmDeleteDialog
 import com.aetheros.ui.components.CreateVaultDialog
@@ -49,6 +55,7 @@ fun VolumesScreen(
     val context = LocalContext.current
     val vaults by viewModel.vaults.collectAsState()
     val providers by viewModel.providers.collectAsState()
+    val mountedVolumeIds by viewModel.mountedVolumeIds.collectAsState()
     val isBusy by viewModel.isBusy.collectAsState()
     val dialogError by viewModel.dialogError.collectAsState()
     val statusBanner by viewModel.statusBanner.collectAsState()
@@ -289,14 +296,32 @@ fun VolumesScreen(
                 contentPadding = PaddingValues(bottom = 16.dp)
             ) {
                 items(filtered, key = { it.id }) { vault ->
+                    val isMounted = vault.unlocked && mountedVolumeIds.contains(vault.id)
                     VaultCard(
                         vault = vault,
+                        isMounted = isMounted,
                         onOpen = { navController.navigate("browser/${vault.id}") },
                         onUnlock = {
                             viewModel.clearDialogError()
                             unlockTarget = vault
                         },
                         onLock = { viewModel.lockVault(vault.id) },
+                        onToggleMount = { viewModel.toggleVaultMount(vault) },
+                        onOpenInFiles = {
+                            val rootUri = DocumentsContract.buildRootUri(
+                                AetherDocumentsProvider.AUTHORITY,
+                                vault.id
+                            )
+                            val rootIntent = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(rootUri, "vnd.android.document/root")
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            runCatching { context.startActivity(rootIntent) }
+                                .onFailure {
+                                    val fallback = Intent(Intent.ACTION_VIEW, rootUri)
+                                    runCatching { context.startActivity(fallback) }
+                                }
+                        },
                         onGenerateRecoveryKit = { viewModel.generateRecoveryKit(vault.id) },
                         onInspectHealth = { viewModel.inspectVaultHealth(vault) },
                         onMigrateStorage = {
@@ -315,9 +340,12 @@ fun VolumesScreen(
 @Composable
 private fun VaultCard(
     vault: EngineVolume,
+    isMounted: Boolean,
     onOpen: () -> Unit,
     onUnlock: () -> Unit,
     onLock: () -> Unit,
+    onToggleMount: () -> Unit,
+    onOpenInFiles: () -> Unit,
     onGenerateRecoveryKit: () -> Unit,
     onInspectHealth: () -> Unit,
     onMigrateStorage: () -> Unit,
@@ -372,6 +400,13 @@ private fun VaultCard(
                         color = if (vault.unlocked) palette.accent else palette.fog,
                         label = if (vault.unlocked) "Unlocked" else "Locked"
                     )
+                    if (isMounted) {
+                        Text(
+                            text = "Mounted",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.accentText
+                        )
+                    }
                 }
             }
 
@@ -396,6 +431,29 @@ private fun VaultCard(
                     onDismissRequest = { menuOpen = false }
                 ) {
                     if (vault.unlocked) {
+                        DropdownMenuItem(
+                            text = { Text(if (isMounted) "Unmount from Files" else "Mount in Files") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (isMounted) Icons.Default.Eject else Icons.Default.Storage,
+                                    contentDescription = null
+                                )
+                            },
+                            onClick = {
+                                menuOpen = false
+                                onToggleMount()
+                            }
+                        )
+                        if (isMounted) {
+                            DropdownMenuItem(
+                                text = { Text("Open in Files") },
+                                leadingIcon = { Icon(Icons.Default.FolderOpen, contentDescription = null) },
+                                onClick = {
+                                    menuOpen = false
+                                    onOpenInFiles()
+                                }
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("Lock") },
                             leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null) },

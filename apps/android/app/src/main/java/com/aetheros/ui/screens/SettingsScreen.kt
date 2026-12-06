@@ -6,7 +6,9 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.Build
+import android.provider.MediaStore
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -36,6 +38,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.aetheros.nativebridge.BiometricAuthHelper
+import com.aetheros.sync.CameraBackupWorker
 import com.aetheros.ui.components.CloudyCard
 import com.aetheros.ui.components.StatusDot
 import com.aetheros.ui.theme.AccentPreset
@@ -67,6 +70,8 @@ fun SettingsScreen(
     val peerHostEnabled by viewModel.peerHostEnabled.collectAsState()
     val engineInfo by viewModel.engineInfo.collectAsState()
     val providers by viewModel.providers.collectAsState()
+    val vaults by viewModel.vaults.collectAsState()
+    val cameraBackup by viewModel.cameraBackupConfig.collectAsState()
     val syncBusy by viewModel.syncBusy.collectAsState()
     val syncMessage by viewModel.syncMessage.collectAsState()
     val syncError by viewModel.syncError.collectAsState()
@@ -74,6 +79,26 @@ fun SettingsScreen(
     var pairingInput by remember { mutableStateOf("") }
     var preferDirectPairing by remember { mutableStateOf(false) }
     var biometricNote by remember { mutableStateOf<String?>(null) }
+    var backupNote by remember { mutableStateOf<String?>(null) }
+
+    val cameraMediaPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        if (grants.values.any { it }) {
+            backupNote = null
+            viewModel.setCameraBackupEnabled(context, true)
+        } else {
+            backupNote = "Media read permission denied"
+        }
+    }
+
+    val freeUpDeleteLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { res ->
+        if (res.resultCode == android.app.Activity.RESULT_OK) {
+            backupNote = "Freed up backed-up camera copies"
+        }
+    }
 
     val notifPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -358,7 +383,7 @@ fun SettingsScreen(
                                         label = peer.pairedVia ?: if (peer.revoked) "Revoked" else "Paired"
                                     )
                                 }
-                                if (!peer.revoked) {
+                                if (!peer.revoked && !peer.deviceId.startsWith("desktop:")) {
                                     TextButton(onClick = { viewModel.revokePairedPeer(peer.deviceId) }) {
                                         Text("Revoke", color = palette.danger)
                                     }
@@ -370,7 +395,112 @@ fun SettingsScreen(
             }
         }
 
-        // Section 2: Appearance & Typography
+        // Section 2: Auto Camera Backup
+        item {
+            CloudyCard(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Auto Camera Backup", style = MaterialTheme.typography.titleMedium, color = palette.text)
+                            Text(
+                                "Watch DCIM/Camera and encrypt new photos & videos into your vault.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.fog
+                            )
+                        }
+                        Switch(
+                            checked = cameraBackup.enabled,
+                            onCheckedChange = { enable ->
+                                if (enable) {
+                                    if (CameraBackupWorker.hasMediaPermission(context)) {
+                                        backupNote = null
+                                        viewModel.setCameraBackupEnabled(context, true)
+                                    } else {
+                                        cameraMediaPermLauncher.launch(CameraBackupWorker.requiredMediaPermissions())
+                                    }
+                                } else {
+                                    viewModel.setCameraBackupEnabled(context, false)
+                                }
+                            }
+                        )
+                    }
+
+                    if (vaults.isNotEmpty()) {
+                        Text("Destination vault", style = MaterialTheme.typography.labelLarge, color = palette.text)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            vaults.forEach { vault ->
+                                OptionChip(
+                                    label = vault.name,
+                                    selected = cameraBackup.targetVolumeId == vault.id,
+                                    onClick = { viewModel.setCameraBackupTargetVault(context, vault.id) }
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = buildString {
+                            append("Status: ${cameraBackup.lastBackupStatus}")
+                            append(" • ${cameraBackup.backedUpTotal} backed up")
+                            cameraBackup.lastBackupAt?.let { append(" • ${it.take(19)}") }
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.fog
+                    )
+
+                    if (!backupNote.isNullOrBlank()) {
+                        Text(backupNote ?: "", style = MaterialTheme.typography.bodySmall, color = palette.accentText)
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { viewModel.backupCameraNow(context) },
+                            enabled = cameraBackup.enabled && !cameraBackup.targetVolumeId.isNullOrBlank(),
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(palette.cornerControl),
+                            border = BorderStroke(1.dp, palette.border)
+                        ) {
+                            Text("Backup now", color = palette.text)
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cameraBackup.backedUpTotal > 0) {
+                            OutlinedButton(
+                                onClick = {
+                                    val uris = viewModel.backedUpMediaUris(context)
+                                    if (uris.isEmpty()) {
+                                        backupNote = "No local copies left to remove"
+                                    } else {
+                                        val pi = MediaStore.createDeleteRequest(context.contentResolver, uris)
+                                        freeUpDeleteLauncher.launch(
+                                            IntentSenderRequest.Builder(pi.intentSender).build()
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(palette.cornerControl),
+                                border = BorderStroke(1.dp, palette.border)
+                            ) {
+                                Text("Free up copies", color = palette.text)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Section 3: Appearance & Typography
         item {
             CloudyCard(modifier = Modifier.fillMaxWidth()) {
                 Column(

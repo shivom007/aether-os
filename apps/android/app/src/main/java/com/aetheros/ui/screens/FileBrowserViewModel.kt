@@ -259,6 +259,27 @@ class FileBrowserViewModel @Inject constructor(
         }
     }
 
+    fun uploadCapturedFile(file: File, mimeType: String) {
+        viewModelScope.launch {
+            _statusBanner.value = "Encrypting capture..."
+            _error.value = null
+            val res = vaultRepo.uploadLocalFile(
+                volumeId = volumeId,
+                parentId = _path.value.last().id,
+                localFile = file,
+                mimeType = mimeType,
+                deleteSourceAfter = true
+            )
+            res.onSuccess { saved ->
+                _statusBanner.value = "Encrypted capture saved as \"${saved.name}\""
+                loadItems()
+            }.onFailure { err ->
+                _statusBanner.value = null
+                _error.value = err.message ?: "Capture upload failed"
+            }
+        }
+    }
+
     fun exportDecryptedFile(file: AetherItem.File, destUri: Uri) {
         viewModelScope.launch {
             _statusBanner.value = "Decrypting \"${file.name}\"..."

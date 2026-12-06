@@ -3,21 +3,23 @@
 //! All methods expose JSON envelopes `{"ok":true,"data":...}` or `{"ok":false,"error":"..."}`
 //! so Rust never panics across the JNI boundary.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use aether_domain::{JobStatus, JobType, ProviderKind, VolumeId, VolumeKind};
 use aether_engine::{AetherEngine, TransferKind, TransferStage, UploadOptions};
-use aether_media::LocalRangeBridge;
+use aether_media::{AetherSeekableStream, LocalRangeBridge};
 use aether_providers::{
     bytes_to_stream, exchange_oauth_code, open_peer_transport_blob, seal_peer_transport_blob,
     start_pkce_loopback, LocalFsProvider, OAuthProviderKind, ProviderConfig, ProviderError,
     StorageProvider, PEER_BLOB_ACCEPT_ENC_HEADER, PEER_BLOB_ENC_HEADER,
 };
-use aether_store::{MemorySecretStore, PeerConfigRecord};
+use aether_store::{CatalogSnapshot, MemorySecretStore, PeerConfigRecord, SyncPairedDeviceEntry};
 use aether_sync::{
     generate_random_secret_b64url, hash_bearer_token, open_json_bundle, seal_json_bundle,
     verify_pairing_proof, PairRequest, PairResponseBundle, PairingPayload, PeerClient,
@@ -25,7 +27,7 @@ use aether_sync::{
     SyncedProviderPayload,
 };
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
 use axum::http::header::{
     ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
 };
@@ -49,6 +51,7 @@ use uuid::Uuid;
 
 const DEFAULT_MOBILE_PEER_PORT: u16 = 17444;
 const MOBILE_PAIRING_TTL: Duration = Duration::from_secs(120);
+const MAX_MOBILE_PEER_BODY_BYTES: usize = 128 * 1024 * 1024;
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static ENGINE_STATE: OnceLock<Mutex<Option<AndroidEngineState>>> = OnceLock::new();
@@ -87,6 +90,16 @@ struct AndroidEngineState {
     mobile_peer_port: u16,
     mobile_peer_host: Arc<Mutex<Option<String>>>,
     mobile_active_pairing: Arc<Mutex<Option<MobileActivePairing>>>,
+    saf_read_streams: Arc<Mutex<HashMap<i64, AetherSeekableStream>>>,
+    next_saf_handle: Arc<AtomicI64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SafStreamHandleDto {
+    handle: i64,
+    file_name: String,
+    mime_type: String,
+    size_bytes: u64,
 }
 
 fn get_mobile_peer_base_url() -> Option<String> {
@@ -500,8 +513,25 @@ async fn build_mobile_export_providers(
                     });
                 }
             }
-            ProviderConfig::RemotePeer { .. } => {
-                // Do not echo RemotePeer loops back to Desktop.
+            ProviderConfig::RemotePeer {
+                ref base_url,
+                ref auth_token,
+                ..
+            } => {
+                // Forward transitive RemotePeer endpoints from other devices in the mesh.
+                let peer_norm = base_url.trim().trim_end_matches('/');
+                let self_norm = mobile_base_url.map(|u| u.trim().trim_end_matches('/'));
+                if !peer_norm.is_empty()
+                    && self_norm != Some(peer_norm)
+                    && !auth_token.trim().is_empty()
+                {
+                    out.push(SyncedProviderPayload {
+                        sync_key,
+                        kind: ProviderKind::Peer,
+                        display_name: prov.display_name,
+                        config: cfg,
+                    });
+                }
             }
             cloud_cfg => {
                 out.push(SyncedProviderPayload {
@@ -514,6 +544,73 @@ async fn build_mobile_export_providers(
         }
     }
     Ok(out)
+}
+
+async fn export_mobile_catalog_snapshot(engine: &AetherEngine) -> Result<CatalogSnapshot, String> {
+    let mut snapshot = engine
+        .store()
+        .export_catalog_snapshot()
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Ok(Some(peer_cfg)) = engine.store().load_peer_config().await {
+        let self_id = peer_cfg.device_id.trim().to_owned();
+        if !self_id.is_empty()
+            && !snapshot
+                .paired_devices
+                .iter()
+                .any(|d| d.device_id == self_id)
+        {
+            let now = Utc::now().to_rfc3339();
+            snapshot.paired_devices.push(SyncPairedDeviceEntry {
+                device_id: self_id,
+                device_name: peer_cfg.device_name,
+                created_at: now.clone(),
+                last_seen_at: Some(now),
+                revoked: false,
+                paired_via: Some("Paired peer".to_owned()),
+            });
+        }
+    }
+    Ok(snapshot)
+}
+
+async fn sync_with_upstream_peer_once(engine: AetherEngine, self_base_url: Option<String>) {
+    let Ok(Some(peer_cfg)) = engine.store().load_peer_config().await else {
+        return;
+    };
+    let Ok(local_snapshot) = export_mobile_catalog_snapshot(&engine).await else {
+        return;
+    };
+    let Ok(outgoing_providers) = build_mobile_export_providers(
+        &engine,
+        &peer_cfg.device_name,
+        &peer_cfg.device_token,
+        self_base_url.as_deref(),
+    )
+    .await
+    else {
+        return;
+    };
+    let client = PeerClient::new();
+    if let Ok((sync_resp, remote_providers)) = client
+        .sync_with_desktop(
+            &peer_cfg.peer_url,
+            &peer_cfg.device_token,
+            local_snapshot,
+            &outgoing_providers,
+        )
+        .await
+    {
+        let _ = apply_synced_providers(&engine, &remote_providers, self_base_url.as_deref()).await;
+        let _ = engine
+            .store()
+            .merge_catalog_snapshot(&sync_resp.catalog)
+            .await;
+        let _ = engine
+            .store()
+            .update_peer_last_sync(&sync_resp.server_time)
+            .await;
+    }
 }
 
 #[derive(Clone)]
@@ -735,12 +832,9 @@ async fn mobile_pair_handler(
     .await
     .map_err(|e| mobile_api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let catalog = state
-        .engine
-        .store()
-        .export_catalog_snapshot()
+    let catalog = export_mobile_catalog_snapshot(&state.engine)
         .await
-        .map_err(|e| mobile_api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| mobile_api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     let bundle = PairResponseBundle {
         device_token,
@@ -749,6 +843,11 @@ async fn mobile_pair_handler(
     };
     let encrypted_bundle_b64 = seal_json_bundle(&session.secret, &bundle)
         .map_err(|e| mobile_api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    tokio::spawn(sync_with_upstream_peer_once(
+        state.engine.clone(),
+        self_url,
+    ));
 
     Ok(Json(SealedPairResponse {
         desktop_name: session.host_name,
@@ -797,12 +896,14 @@ async fn mobile_sync_handler(
             .map_err(|e| mobile_api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
     );
 
-    let catalog = state
-        .engine
-        .store()
-        .export_catalog_snapshot()
+    let catalog = export_mobile_catalog_snapshot(&state.engine)
         .await
-        .map_err(|e| mobile_api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| mobile_api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    tokio::spawn(sync_with_upstream_peer_once(
+        state.engine.clone(),
+        self_url,
+    ));
 
     Ok(Json(PeerSyncResponse {
         catalog,
@@ -991,6 +1092,7 @@ async fn start_mobile_peer_server(
                 .put(mobile_put_blob_handler)
                 .delete(mobile_delete_blob_handler),
         )
+        .layer(DefaultBodyLimit::max(MAX_MOBILE_PEER_BODY_BYTES))
         .with_state(state);
 
     tokio::spawn(async move {
@@ -1023,6 +1125,35 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeI
             .map_err(|_| "wrapping key must be 32 bytes".to_owned())?;
 
         let rt = runtime()?;
+        if let Some(existing_engine) = state_cell()
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().filter(|st| st.db_path == db).map(|st| st.engine.clone()))
+        {
+            let info = rt.block_on(async {
+                let prov_count = existing_engine
+                    .store()
+                    .list_providers()
+                    .await
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                let vol_count = existing_engine
+                    .store()
+                    .list_volumes()
+                    .await
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                Ok::<_, String>(EngineInfoDto {
+                    db_path: db,
+                    crypto_version: "v3".into(),
+                    provider_count: prov_count,
+                    volume_count: vol_count,
+                    unlocked_count: existing_engine.unlocked_volume_ids().len(),
+                })
+            })?;
+            return Ok(info);
+        }
+
         let mobile_peer_host = Arc::new(Mutex::new(None));
         let mobile_active_pairing = Arc::new(Mutex::new(None));
         let (engine, shutdown, mobile_peer_port, info) = rt.block_on(async {
@@ -1041,14 +1172,11 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeI
                 .list_providers()
                 .await
                 .map_err(|e| e.to_string())?;
-            let is_paired = engine
-                .store()
-                .load_peer_config()
-                .await
-                .map_err(|e| e.to_string())?
-                .is_some();
+            let has_local = existing_providers
+                .iter()
+                .any(|p| p.provider_kind == ProviderKind::Local);
 
-            if existing_providers.is_empty() && !is_paired {
+            if !has_local {
                 engine
                     .add_provider(
                         ProviderKind::Local,
@@ -1118,6 +1246,8 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeI
             mobile_peer_port,
             mobile_peer_host,
             mobile_active_pairing,
+            saf_read_streams: Arc::new(Mutex::new(HashMap::new())),
+            next_saf_handle: Arc::new(AtomicI64::new(1)),
         });
 
         Ok(info)
@@ -1249,6 +1379,18 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeU
     finish_json_result(&mut env, res)
 }
 
+fn cancel_all_saf_streams() {
+    if let Ok(guard) = state_cell().lock() {
+        if let Some(st) = guard.as_ref() {
+            if let Ok(mut map) = st.saf_read_streams.lock() {
+                for (_, stream) in map.drain() {
+                    stream.cancel_prefetches();
+                }
+            }
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeLockVolume<
     'local,
@@ -1268,6 +1410,7 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeL
             if let Some(b) = bridge.lock().await.take() {
                 b.shutdown();
             }
+            cancel_all_saf_streams();
             engine.lock_volume(&vid);
             Ok(true)
         })
@@ -1287,6 +1430,7 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeL
             if let Some(b) = bridge.lock().await.take() {
                 b.shutdown();
             }
+            cancel_all_saf_streams();
             engine.lock_all_volumes();
             Ok(true)
         })
@@ -2138,7 +2282,7 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeP
 
             // Push Android's local storage provider + catalog immediately if our peer IP is known.
             if self_base_url.is_some() {
-                if let Ok(local_snapshot) = engine.store().export_catalog_snapshot().await {
+                if let Ok(local_snapshot) = export_mobile_catalog_snapshot(&engine).await {
                     if let Ok(mobile_providers) = build_mobile_export_providers(
                         &engine,
                         device_name.trim(),
@@ -2147,14 +2291,26 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeP
                     )
                     .await
                     {
-                        let _ = client
+                        if let Ok((sync_resp, remote_providers)) = client
                             .sync_with_desktop(
                                 &peer_url,
                                 &device_token,
                                 local_snapshot,
                                 &mobile_providers,
                             )
+                            .await
+                        {
+                            let _ = apply_synced_providers(
+                                &engine,
+                                &remote_providers,
+                                self_base_url.as_deref(),
+                            )
                             .await;
+                            let _ = engine
+                                .store()
+                                .merge_catalog_snapshot(&sync_resp.catalog)
+                                .await;
+                        }
                     }
                 }
             }
@@ -2183,58 +2339,190 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeS
         let self_base_url = get_mobile_peer_base_url();
         let rt = runtime()?;
         rt.block_on(async {
-            let peer_cfg = engine
+            let peer_opt = engine
                 .store()
                 .load_peer_config()
                 .await
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "Not paired with a Desktop peer yet".to_owned())?;
-
-            let local_snapshot = engine
-                .store()
-                .export_catalog_snapshot()
-                .await
                 .map_err(|e| e.to_string())?;
 
-            let outgoing_providers = build_mobile_export_providers(
-                &engine,
-                &peer_cfg.device_name,
-                &peer_cfg.device_token,
-                self_base_url.as_deref(),
-            )
-            .await?;
+            let self_norm = self_base_url
+                .as_deref()
+                .map(|u| u.trim().trim_end_matches('/').to_owned());
+            let upstream_norm = peer_opt
+                .as_ref()
+                .map(|p| p.peer_url.trim().trim_end_matches('/').to_owned());
+
+            let raw_providers = engine
+                .store()
+                .export_providers_with_sync_keys()
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut extra_peers: Vec<(String, String)> = Vec::new();
+            for (_prov, _sync_key, cfg_json) in raw_providers {
+                let Ok(ProviderConfig::RemotePeer {
+                    base_url,
+                    auth_token,
+                    ..
+                }) = serde_json::from_slice::<ProviderConfig>(&cfg_json)
+                else {
+                    continue;
+                };
+                let norm = base_url.trim().trim_end_matches('/').to_owned();
+                if norm.is_empty()
+                    || self_norm.as_deref() == Some(norm.as_str())
+                    || upstream_norm.as_deref() == Some(norm.as_str())
+                    || auth_token.trim().is_empty()
+                {
+                    continue;
+                }
+                if !extra_peers.iter().any(|(u, _)| u == &norm) {
+                    extra_peers.push((norm, auth_token));
+                }
+            }
+
+            if peer_opt.is_none() && extra_peers.is_empty() {
+                return Err("Not paired with any peer yet".to_owned());
+            }
+
+            let local_dev_name = peer_opt
+                .as_ref()
+                .map(|p| p.device_name.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Aether Android".to_owned());
 
             let client = PeerClient::new();
-            let (sync_resp, remote_providers) = client
-                .sync_with_desktop(
-                    &peer_cfg.peer_url,
-                    &peer_cfg.device_token,
-                    local_snapshot,
-                    &outgoing_providers,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut peers_succeeded = 0usize;
+            let mut providers_synced = 0usize;
+            let mut volumes_upserted = 0usize;
+            let mut folders_upserted = 0usize;
+            let mut files_upserted = 0usize;
+            let mut tombstones_applied = 0usize;
+            let mut last_server_time = chrono::Utc::now().to_rfc3339();
+            let mut last_err: Option<String> = None;
 
-            let providers_synced =
-                apply_synced_providers(&engine, &remote_providers, self_base_url.as_deref()).await?;
-            let stats = engine
-                .store()
-                .merge_catalog_snapshot(&sync_resp.catalog)
-                .await
-                .map_err(|e| e.to_string())?;
-            engine
-                .store()
-                .update_peer_last_sync(&sync_resp.server_time)
-                .await
-                .map_err(|e| e.to_string())?;
+            if let Some(ref peer_cfg) = peer_opt {
+                let local_snapshot = export_mobile_catalog_snapshot(&engine).await?;
+                let outgoing_providers = build_mobile_export_providers(
+                    &engine,
+                    &peer_cfg.device_name,
+                    &peer_cfg.device_token,
+                    self_base_url.as_deref(),
+                )
+                .await?;
+                match client
+                    .sync_with_desktop(
+                        &peer_cfg.peer_url,
+                        &peer_cfg.device_token,
+                        local_snapshot,
+                        &outgoing_providers,
+                    )
+                    .await
+                {
+                    Ok((sync_resp, remote_providers)) => {
+                        let pcount = apply_synced_providers(
+                            &engine,
+                            &remote_providers,
+                            self_base_url.as_deref(),
+                        )
+                        .await?;
+                        let stats = engine
+                            .store()
+                            .merge_catalog_snapshot(&sync_resp.catalog)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        engine
+                            .store()
+                            .update_peer_last_sync(&sync_resp.server_time)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        peers_succeeded += 1;
+                        providers_synced += pcount;
+                        volumes_upserted += stats.volumes_upserted;
+                        folders_upserted += stats.folders_upserted;
+                        files_upserted += stats.files_upserted;
+                        tombstones_applied += stats.tombstones_applied;
+                        last_server_time = sync_resp.server_time;
+                    }
+                    Err(e) => {
+                        last_err = Some(e.to_string());
+                    }
+                }
+            }
+
+            let mut extra_changes = 0usize;
+            for (peer_url, peer_token) in extra_peers {
+                let local_snapshot = export_mobile_catalog_snapshot(&engine).await?;
+                // Advertise this phone's own Local storage using a token that *this* phone accepts
+                // (never overwrite it with `peer_token`, which belongs to the remote device).
+                let self_access_token = peer_opt
+                    .as_ref()
+                    .map(|p| p.device_token.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(peer_token.as_str());
+                let outgoing_providers = build_mobile_export_providers(
+                    &engine,
+                    &local_dev_name,
+                    self_access_token,
+                    self_base_url.as_deref(),
+                )
+                .await?;
+                match client
+                    .sync_with_desktop(
+                        &peer_url,
+                        &peer_token,
+                        local_snapshot,
+                        &outgoing_providers,
+                    )
+                    .await
+                {
+                    Ok((sync_resp, remote_providers)) => {
+                        let pcount = apply_synced_providers(
+                            &engine,
+                            &remote_providers,
+                            self_base_url.as_deref(),
+                        )
+                        .await?;
+                        let stats = engine
+                            .store()
+                            .merge_catalog_snapshot(&sync_resp.catalog)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        peers_succeeded += 1;
+                        providers_synced += pcount;
+                        volumes_upserted += stats.volumes_upserted;
+                        folders_upserted += stats.folders_upserted;
+                        files_upserted += stats.files_upserted;
+                        tombstones_applied += stats.tombstones_applied;
+                        extra_changes += pcount
+                            + stats.volumes_upserted
+                            + stats.folders_upserted
+                            + stats.files_upserted
+                            + stats.tombstones_applied;
+                        last_server_time = sync_resp.server_time;
+                    }
+                    Err(e) => {
+                        if last_err.is_none() {
+                            last_err = Some(e.to_string());
+                        }
+                    }
+                }
+            }
+
+            if peers_succeeded == 0 {
+                return Err(last_err.unwrap_or_else(|| "Peer sync failed".to_owned()));
+            }
+
+            if extra_changes > 0 && peer_opt.is_some() {
+                sync_with_upstream_peer_once(engine.clone(), self_base_url.clone()).await;
+            }
 
             Ok(SyncResultDto {
                 providers_synced,
-                volumes_upserted: stats.volumes_upserted,
-                folders_upserted: stats.folders_upserted,
-                files_upserted: stats.files_upserted,
-                tombstones_applied: stats.tombstones_applied,
-                server_time: sync_resp.server_time,
+                volumes_upserted,
+                folders_upserted,
+                files_upserted,
+                tombstones_applied,
+                server_time: last_server_time,
             })
         })
     })();
@@ -2461,6 +2749,13 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeL
         let (engine, _, _, _) = get_engine_snapshot()?;
         let rt = runtime()?;
         rt.block_on(async {
+            let self_device_id = engine
+                .store()
+                .load_peer_config()
+                .await
+                .ok()
+                .flatten()
+                .map(|p| p.device_id);
             let devs = engine
                 .store()
                 .list_paired_devices()
@@ -2468,6 +2763,7 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeL
                 .map_err(|e| e.to_string())?;
             Ok(devs
                 .into_iter()
+                .filter(|d| self_device_id.as_deref() != Some(d.device_id.as_str()))
                 .map(|d| PairedPeerDto {
                     device_id: d.device_id,
                     device_name: d.device_name,
@@ -2773,4 +3069,112 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeL
         })
     })();
     finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeOpenSafReadStream<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    file_id: jlong,
+) -> jstring {
+    let res: Result<SafStreamHandleDto, String> = (|| {
+        let (engine, streams_arc, next_handle_arc) = {
+            let guard = state_cell()
+                .lock()
+                .map_err(|_| "engine state lock poisoned".to_owned())?;
+            let st = guard
+                .as_ref()
+                .ok_or_else(|| "AetherEngine is not initialized yet".to_owned())?;
+            (
+                st.engine.clone(),
+                Arc::clone(&st.saf_read_streams),
+                Arc::clone(&st.next_saf_handle),
+            )
+        };
+        let rt = runtime()?;
+        let (stream, file) = rt.block_on(async {
+            let (stream, file, _meta) = engine
+                .open_seekable_stream(file_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>((stream, file))
+        })?;
+        let handle = next_handle_arc.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut map) = streams_arc.lock() {
+            map.insert(handle, stream);
+        } else {
+            return Err("SAF stream map lock poisoned".to_owned());
+        }
+        Ok(SafStreamHandleDto {
+            handle,
+            file_name: file.name,
+            mime_type: file.mime_type,
+            size_bytes: file.size_bytes,
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeReadSafStreamRange<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    offset: jlong,
+    length: jint,
+) -> jbyteArray {
+    if offset < 0 || length < 0 {
+        return std::ptr::null_mut();
+    }
+    if length == 0 {
+        return env
+            .byte_array_from_slice(&[])
+            .map(|a| a.into_raw())
+            .unwrap_or_else(|_| std::ptr::null_mut());
+    }
+    let stream_opt: Option<AetherSeekableStream> = state_cell()
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref().and_then(|st| {
+                st.saf_read_streams
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(&handle).map(|s| s.clone_handle()))
+            })
+        });
+    let Some(stream) = stream_opt else {
+        return std::ptr::null_mut();
+    };
+    let Ok(rt) = runtime() else {
+        return std::ptr::null_mut();
+    };
+    let Ok(bytes) = rt.block_on(stream.read_range(offset as u64, length as usize)) else {
+        return std::ptr::null_mut();
+    };
+    env.byte_array_from_slice(&bytes)
+        .map(|a| a.into_raw())
+        .unwrap_or_else(|_| std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeCloseSafReadStream<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jstring {
+    let removed = state_cell().lock().ok().and_then(|g| {
+        g.as_ref()
+            .and_then(|st| st.saf_read_streams.lock().ok().and_then(|mut m| m.remove(&handle)))
+    });
+    if let Some(stream) = removed {
+        stream.cancel_prefetches();
+    }
+    finish_json_result(&mut env, Ok(true))
 }

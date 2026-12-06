@@ -35,8 +35,8 @@ pub use secrets::{open_provider_config, seal_provider_config, LocalSecretStore, 
 pub use secrets::OsKeyringStore;
 pub use sync_catalog::{
     CatalogMergeStats, CatalogSnapshot, PairedDeviceRecord, PeerConfigRecord, SyncChunkEntry,
-    SyncFileEntry, SyncFileVersionEntry, SyncFolderEntry, SyncRecoveryKitEntry, SyncShardEntry,
-    SyncTombstoneEntry, SyncVolumeEntry,
+    SyncFileEntry, SyncFileVersionEntry, SyncFolderEntry, SyncPairedDeviceEntry,
+    SyncRecoveryKitEntry, SyncShardEntry, SyncTombstoneEntry, SyncVolumeEntry,
 };
 pub use volumes::CreateVolumeInput;
 

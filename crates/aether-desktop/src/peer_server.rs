@@ -17,7 +17,7 @@ use aether_providers::{
     open_peer_transport_blob, seal_peer_transport_blob, LocalFsProvider, ProviderConfig,
     ProviderError, StorageProvider, PEER_BLOB_ACCEPT_ENC_HEADER, PEER_BLOB_ENC_HEADER,
 };
-use aether_store::PairedDeviceRecord;
+use aether_store::{CatalogSnapshot, PairedDeviceRecord, SyncPairedDeviceEntry};
 use aether_sync::{
     generate_random_secret_b64url, hash_bearer_token, open_json_bundle, seal_json_bundle,
     verify_pairing_proof, DelegatedPairingResponse, PairRequest, PairResponseBundle,
@@ -26,7 +26,7 @@ use aether_sync::{
 };
 use aether_ui::{UiEvent, UiPairedDevice, UiPairingSession, UiPeerState};
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::header::{ACCEPT_RANGES, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -42,6 +42,7 @@ use uuid::Uuid;
 
 /// Default TCP port listened on by the embedded Tailscale/LAN peer server.
 pub const DEFAULT_PEER_PORT: u16 = 17443;
+const MAX_PEER_BODY_BYTES: usize = 128 * 1024 * 1024;
 
 const PAIRING_TTL: Duration = Duration::from_secs(120);
 const LOCAL_FOCUS_HEADER: &str = "x-aether-focus";
@@ -126,6 +127,7 @@ impl PeerServerHandle {
                     .put(put_blob_handler)
                     .delete(delete_blob_handler),
             )
+            .layer(DefaultBodyLimit::max(MAX_PEER_BODY_BYTES))
             .with_state(state);
 
         tokio::spawn(async move {
@@ -219,12 +221,8 @@ impl PeerServerHandle {
         let mut last_err: Option<String> = None;
 
         for (base_url, auth_token) in peer_endpoints {
-            let local_snapshot = self
-                .engine
-                .store()
-                .export_catalog_snapshot()
-                .await
-                .map_err(|e| e.to_string())?;
+            let local_snapshot =
+                export_desktop_catalog_snapshot(&self.engine, &self.inner.desktop_name).await?;
             let desktop_providers =
                 export_providers_for_peer(&self.engine, &adv_url, &auth_token).await?;
 
@@ -254,6 +252,8 @@ impl PeerServerHandle {
             if let Some(err) = last_err {
                 return Err(err);
             }
+        } else {
+            let _ = self.inner.sync_notify.send(());
         }
 
         Ok((peers_synced, volumes_upserted, files_upserted))
@@ -292,6 +292,7 @@ impl PeerServerHandle {
                 None
             });
 
+        let self_id = desktop_self_device_id(&self.inner.desktop_name);
         let paired_devices = self
             .engine
             .store()
@@ -299,6 +300,7 @@ impl PeerServerHandle {
             .await
             .unwrap_or_default()
             .into_iter()
+            .filter(|d| d.device_id != self_id)
             .map(|d| UiPairedDevice {
                 device_id: d.device_id,
                 device_name: d.device_name,
@@ -426,11 +428,40 @@ async fn authenticate_bearer(
     Ok((device, auth.to_owned()))
 }
 
+fn desktop_self_device_id(desktop_name: &str) -> String {
+    format!("desktop:{}", desktop_name.trim())
+}
+
+async fn export_desktop_catalog_snapshot(
+    engine: &AetherEngine,
+    desktop_name: &str,
+) -> Result<CatalogSnapshot, String> {
+    let mut snapshot = engine
+        .store()
+        .export_catalog_snapshot()
+        .await
+        .map_err(|e| e.to_string())?;
+    let self_id = desktop_self_device_id(desktop_name);
+    if !snapshot.paired_devices.iter().any(|d| d.device_id == self_id) {
+        let now = Utc::now().to_rfc3339();
+        snapshot.paired_devices.push(SyncPairedDeviceEntry {
+            device_id: self_id,
+            device_name: desktop_name.trim().to_owned(),
+            created_at: now.clone(),
+            last_seen_at: Some(now),
+            revoked: false,
+            paired_via: Some("Desktop hub".to_owned()),
+        });
+    }
+    Ok(snapshot)
+}
+
 async fn export_providers_for_peer(
     engine: &AetherEngine,
     advertised_url: &str,
     device_token: &str,
 ) -> Result<Vec<SyncedProviderPayload>, String> {
+    let self_norm = advertised_url.trim().trim_end_matches('/');
     let list = engine
         .store()
         .export_providers_with_sync_keys()
@@ -454,8 +485,22 @@ async fn export_providers_for_peer(
                     },
                 });
             }
-            ProviderConfig::RemotePeer { .. } => {
-                // Do not re-export RemotePeer loops.
+            ProviderConfig::RemotePeer {
+                ref base_url,
+                ref auth_token,
+                ..
+            } => {
+                // Forward transitive RemotePeer storage from other devices in the mesh.
+                let peer_norm = base_url.trim().trim_end_matches('/');
+                if !peer_norm.is_empty() && peer_norm != self_norm && !auth_token.trim().is_empty()
+                {
+                    out.push(SyncedProviderPayload {
+                        sync_key,
+                        kind: ProviderKind::Peer,
+                        display_name: prov.display_name,
+                        config: cfg,
+                    });
+                }
             }
             cloud_cfg => {
                 out.push(SyncedProviderPayload {
@@ -547,12 +592,9 @@ async fn pair_handler(
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let catalog = state
-        .engine
-        .store()
-        .export_catalog_snapshot()
+    let catalog = export_desktop_catalog_snapshot(&state.engine, &state.inner.desktop_name)
         .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     let bundle = PairResponseBundle {
         device_token,
@@ -689,12 +731,9 @@ async fn sync_handler(
             .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
     );
 
-    let catalog = state
-        .engine
-        .store()
-        .export_catalog_snapshot()
+    let catalog = export_desktop_catalog_snapshot(&state.engine, &state.inner.desktop_name)
         .await
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     let _ = state.inner.sync_notify.send(());
 
@@ -1080,5 +1119,494 @@ mod tests {
         assert_eq!(dev2.paired_via.as_deref(), Some("Paired via Pixel 9"));
 
         shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn three_device_mesh_roster_and_transitive_provider_sync() {
+        // Simulates Desktop (A) <-> Vivo (B) <-> OnePlus (C), where C pairs directly with B.
+        let dir_a = TempDir::new().unwrap();
+        let dir_b = TempDir::new().unwrap();
+        let dir_c = TempDir::new().unwrap();
+
+        let eng_a = AetherEngine::open(
+            &dir_a.path().join("a.db"),
+            Arc::new(MemorySecretStore::from_bytes([0x61u8; 32])),
+        )
+        .await
+        .unwrap();
+        eng_a
+            .add_provider(
+                ProviderKind::Local,
+                "PC Local",
+                &ProviderConfig::Local {
+                    root_dir: dir_a.path().join("storage_a"),
+                },
+            )
+            .await
+            .unwrap();
+
+        let eng_b = AetherEngine::open(
+            &dir_b.path().join("b.db"),
+            Arc::new(MemorySecretStore::from_bytes([0x62u8; 32])),
+        )
+        .await
+        .unwrap();
+        eng_b
+            .add_provider(
+                ProviderKind::Local,
+                "Vivo Local",
+                &ProviderConfig::Local {
+                    root_dir: dir_b.path().join("storage_b"),
+                },
+            )
+            .await
+            .unwrap();
+
+        let eng_c = AetherEngine::open(
+            &dir_c.path().join("c.db"),
+            Arc::new(MemorySecretStore::from_bytes([0x63u8; 32])),
+        )
+        .await
+        .unwrap();
+        eng_c
+            .add_provider(
+                ProviderKind::Local,
+                "OnePlus Local",
+                &ProviderConfig::Local {
+                    root_dir: dir_c.path().join("storage_c"),
+                },
+            )
+            .await
+            .unwrap();
+
+        let shutdown = CancellationToken::new();
+        let handle_a = PeerServerHandle::start(
+            eng_a.clone(),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            None,
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let url_a = format!("http://{}", handle_a.inner.listen_addr);
+        handle_a.set_advertised_url(url_a.clone());
+
+        let handle_b = PeerServerHandle::start(
+            eng_b.clone(),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            None,
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let url_b = format!("http://{}", handle_b.inner.listen_addr);
+        handle_b.set_advertised_url(url_b.clone());
+
+        let client = PeerClient::new();
+
+        // 1. B pairs with Desktop A.
+        let qr_a = handle_a.generate_pairing_session().unwrap();
+        let (bundle_ab, _) = client
+            .pair_with_desktop(&PairingPayload::parse(&qr_a.pairing_uri).unwrap(), "vivo-id", "Vivo i2401")
+            .await
+            .unwrap();
+        apply_peer_providers(&eng_b, &bundle_ab.providers, &url_b)
+            .await
+            .unwrap();
+        eng_b
+            .store()
+            .merge_catalog_snapshot(&bundle_ab.catalog)
+            .await
+            .unwrap();
+
+        // 2. C pairs directly with B (creating a direct phone-to-phone link on B).
+        let qr_b = handle_b.generate_pairing_session().unwrap();
+        let (bundle_bc, _) = client
+            .pair_with_desktop(
+                &PairingPayload::parse(&qr_b.pairing_uri).unwrap(),
+                "oneplus-id",
+                "OnePlus CPH2569",
+            )
+            .await
+            .unwrap();
+        apply_peer_providers(&eng_c, &bundle_bc.providers, "http://127.0.0.1:59999")
+            .await
+            .unwrap();
+        eng_c
+            .store()
+            .merge_catalog_snapshot(&bundle_bc.catalog)
+            .await
+            .unwrap();
+
+        // C pushes its own RemotePeer pointer + vault file to B.
+        let c_vol = eng_c
+            .create_volume(
+                "OnePlus Vault",
+                "",
+                VolumeKind::Enterprise,
+                Some(eng_c.store().list_providers().await.unwrap()[0].id),
+                1,
+                0,
+                &SecretString::from("mesh-pass"),
+            )
+            .await
+            .unwrap();
+        let c_prov = eng_c.store().list_providers().await.unwrap()[0].clone();
+        let c_keys = eng_c.store().ensure_provider_sync_keys().await.unwrap();
+        let c_sync_key = c_keys.get(&c_prov.id).unwrap().clone();
+        let c_remote_payload = vec![SyncedProviderPayload {
+            sync_key: c_sync_key,
+            kind: ProviderKind::Peer,
+            display_name: "OnePlus Local".into(),
+            config: ProviderConfig::RemotePeer {
+                base_url: "http://127.0.0.1:59998".into(),
+                remote_provider_id: c_prov.id,
+                auth_token: bundle_bc.device_token.clone(),
+            },
+        }];
+        let c_snap = eng_c.store().export_catalog_snapshot().await.unwrap();
+        let (b_resp_for_c, b_provs_for_c) = client
+            .sync_with_desktop(&url_b, &bundle_bc.device_token, c_snap, &c_remote_payload)
+            .await
+            .unwrap();
+        apply_peer_providers(&eng_b, &[], &url_b).await.unwrap();
+        // Verify C received Desktop A's forwarded RemotePeer pointer via B.
+        assert!(
+            b_provs_for_c
+                .iter()
+                .any(|p| matches!(&p.config, ProviderConfig::RemotePeer { base_url, .. } if base_url == &url_a)),
+            "B should transitively forward Desktop A's RemotePeer provider to C"
+        );
+        eng_c
+            .store()
+            .merge_catalog_snapshot(&b_resp_for_c.catalog)
+            .await
+            .unwrap();
+
+        // 3. B syncs upstream with Desktop A (carrying C's roster entry, vault, and RemotePeer).
+        let b_snap = eng_b.store().export_catalog_snapshot().await.unwrap();
+        let b_provs = export_providers_for_peer(&eng_b, &url_b, &bundle_ab.device_token)
+            .await
+            .unwrap();
+        let (a_resp_for_b, _a_provs_for_b) = client
+            .sync_with_desktop(&url_a, &bundle_ab.device_token, b_snap, &b_provs)
+            .await
+            .unwrap();
+        eng_b
+            .store()
+            .merge_catalog_snapshot(&a_resp_for_b.catalog)
+            .await
+            .unwrap();
+
+        // Verify Desktop A UI state sees BOTH Vivo and OnePlus (filtering out Desktop itself).
+        let ui_a = handle_a.snapshot_ui_state().await;
+        let a_ids: Vec<&str> = ui_a.paired_devices.iter().map(|d| d.device_id.as_str()).collect();
+        assert!(a_ids.contains(&"vivo-id"));
+        assert!(a_ids.contains(&"oneplus-id"));
+        assert!(!a_ids.iter().any(|id| id.starts_with("desktop:")));
+
+        // Verify Desktop A received C's vault AND C's transitive RemotePeer provider without overwriting A's Local provider.
+        assert!(eng_a
+            .store()
+            .list_volumes()
+            .await
+            .unwrap()
+            .iter()
+            .any(|v| v.id == c_vol.id));
+        let a_providers = eng_a.store().list_providers().await.unwrap();
+        assert!(a_providers.iter().any(|p| p.provider_kind == ProviderKind::Local));
+        assert!(a_providers
+            .iter()
+            .filter(|p| p.provider_kind == ProviderKind::Peer)
+            .count()
+            >= 2);
+
+        // Verify C sees Desktop hub AND sibling/parent devices in its paired_devices table.
+        let c_devs: Vec<String> = eng_c
+            .store()
+            .list_paired_devices()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| d.device_id)
+            .collect();
+        assert!(c_devs.iter().any(|id| id.starts_with("desktop:")));
+
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn large_blob_upload_over_2mib_succeeds() {
+        let desk_dir = TempDir::new().unwrap();
+        let andr_dir = TempDir::new().unwrap();
+
+        let desk_engine = AetherEngine::open(
+            &desk_dir.path().join("desk.db"),
+            Arc::new(MemorySecretStore::from_bytes([0x71u8; 32])),
+        )
+        .await
+        .unwrap();
+        desk_engine
+            .add_provider(
+                ProviderKind::Local,
+                "PC Storage",
+                &ProviderConfig::Local {
+                    root_dir: desk_dir.path().join("disk"),
+                },
+            )
+            .await
+            .unwrap();
+
+        let shutdown = CancellationToken::new();
+        let peer_handle = PeerServerHandle::start(
+            desk_engine.clone(),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            None,
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let listen = format!("http://{}", peer_handle.inner.listen_addr);
+        peer_handle.set_advertised_url(listen.clone());
+
+        let pairing = peer_handle.generate_pairing_session().unwrap();
+        let client = PeerClient::new();
+        let (bundle, _) = client
+            .pair_with_desktop(&PairingPayload::parse(&pairing.pairing_uri).unwrap(), "vivo-large", "Vivo")
+            .await
+            .unwrap();
+
+        let andr_engine = AetherEngine::open(
+            &andr_dir.path().join("andr.db"),
+            Arc::new(MemorySecretStore::from_bytes([0x72u8; 32])),
+        )
+        .await
+        .unwrap();
+        apply_peer_providers(&andr_engine, &bundle.providers, "http://127.0.0.1:59990")
+            .await
+            .unwrap();
+        andr_engine
+            .store()
+            .merge_catalog_snapshot(&bundle.catalog)
+            .await
+            .unwrap();
+
+        let remote_prov = andr_engine.store().list_providers().await.unwrap()[0].clone();
+        let vol = andr_engine
+            .create_volume(
+                "LargeMedia",
+                "",
+                VolumeKind::Enterprise,
+                Some(remote_prov.id),
+                1,
+                0,
+                &SecretString::from("large-pass"),
+            )
+            .await
+            .unwrap();
+
+        // 3 MiB payload (> Axum's default 2 MiB DefaultBodyLimit)
+        let big_payload = vec![0xABu8; 3 * 1024 * 1024];
+        let src_path = andr_dir.path().join("photo_3mb.jpg");
+        tokio::fs::write(&src_path, &big_payload).await.unwrap();
+        let uploaded = andr_engine
+            .upload_file(
+                &vol.id,
+                None,
+                &src_path,
+                "image/jpeg",
+                EngineUploadOptions::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let out_path = andr_dir.path().join("downloaded_3mb.jpg");
+        andr_engine
+            .download_file(uploaded.id, &out_path, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::read(&out_path).await.unwrap(), big_payload);
+
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn phone_to_phone_vault_upload_succeeds_while_desktop_is_offline() {
+        let desk_dir = TempDir::new().unwrap();
+        let vivo_dir = TempDir::new().unwrap();
+        let oneplus_dir = TempDir::new().unwrap();
+
+        let eng_desk = AetherEngine::open(
+            &desk_dir.path().join("desk.db"),
+            Arc::new(MemorySecretStore::from_bytes([0x81u8; 32])),
+        )
+        .await
+        .unwrap();
+        eng_desk
+            .add_provider(
+                ProviderKind::Local,
+                "PC Storage",
+                &ProviderConfig::Local {
+                    root_dir: desk_dir.path().join("pc_disk"),
+                },
+            )
+            .await
+            .unwrap();
+
+        let eng_vivo = AetherEngine::open(
+            &vivo_dir.path().join("vivo.db"),
+            Arc::new(MemorySecretStore::from_bytes([0x82u8; 32])),
+        )
+        .await
+        .unwrap();
+        let vivo_local = eng_vivo
+            .add_provider(
+                ProviderKind::Local,
+                "On-device storage",
+                &ProviderConfig::Local {
+                    root_dir: vivo_dir.path().join("vivo_disk"),
+                },
+            )
+            .await
+            .unwrap();
+
+        let eng_oneplus = AetherEngine::open(
+            &oneplus_dir.path().join("oneplus.db"),
+            Arc::new(MemorySecretStore::from_bytes([0x83u8; 32])),
+        )
+        .await
+        .unwrap();
+
+        let desk_shutdown = CancellationToken::new();
+        let phone_shutdown = CancellationToken::new();
+
+        let handle_desk = PeerServerHandle::start(
+            eng_desk.clone(),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            None,
+            desk_shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let url_desk = format!("http://{}", handle_desk.inner.listen_addr);
+        handle_desk.set_advertised_url(url_desk.clone());
+
+        let handle_vivo = PeerServerHandle::start(
+            eng_vivo.clone(),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            None,
+            phone_shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let url_vivo = format!("http://{}", handle_vivo.inner.listen_addr);
+        handle_vivo.set_advertised_url(url_vivo.clone());
+
+        // Create Vivo's phone vault targeting Vivo Local storage
+        let vivo_vol = eng_vivo
+            .create_volume(
+                "shiv phone",
+                "",
+                VolumeKind::Enterprise,
+                Some(vivo_local.id),
+                1,
+                0,
+                &SecretString::from("phone-secret"),
+            )
+            .await
+            .unwrap();
+
+        let client = PeerClient::new();
+        // Vivo pairs with Desktop and pushes its Local RemotePeer pointer + vault to Desktop
+        let qr1 = handle_desk.generate_pairing_session().unwrap();
+        let (bundle_v, _) = client
+            .pair_with_desktop(&PairingPayload::parse(&qr1.pairing_uri).unwrap(), "vivo-1", "vivo I2401")
+            .await
+            .unwrap();
+        // On Android, `authenticate_mobile_peer` accepts Vivo's own `peer_cfg.device_token`.
+        eng_vivo
+            .store()
+            .register_paired_device(
+                "vivo-self-token",
+                "vivo I2401",
+                &hash_bearer_token(&bundle_v.device_token),
+            )
+            .await
+            .unwrap();
+        let vivo_provs = export_providers_for_peer(&eng_vivo, &url_vivo, &bundle_v.device_token)
+            .await
+            .unwrap();
+        let vivo_snap = eng_vivo.store().export_catalog_snapshot().await.unwrap();
+        let (resp_d, _) = client
+            .sync_with_desktop(&url_desk, &bundle_v.device_token, vivo_snap, &vivo_provs)
+            .await
+            .unwrap();
+        eng_vivo.store().merge_catalog_snapshot(&resp_d.catalog).await.unwrap();
+
+        // OnePlus pairs via Desktop (delegated), receiving Vivo's transitive RemotePeer provider & vault
+        let qr2 = handle_desk.generate_pairing_session().unwrap();
+        let (bundle_o, _) = client
+            .pair_with_desktop(&PairingPayload::parse(&qr2.pairing_uri).unwrap(), "oneplus-1", "OnePlus")
+            .await
+            .unwrap();
+        apply_peer_providers(&eng_oneplus, &bundle_o.providers, "http://127.0.0.1:59997")
+            .await
+            .unwrap();
+        eng_oneplus
+            .store()
+            .merge_catalog_snapshot(&bundle_o.catalog)
+            .await
+            .unwrap();
+
+        // Now turn Desktop COMPLETELY OFF!
+        desk_shutdown.cancel();
+        drop(handle_desk);
+
+        // OnePlus unlocks Vivo's mounted vault and captures/uploads a photo while Desktop is offline.
+        eng_oneplus
+            .unlock_volume(&vivo_vol.id, &SecretString::from("phone-secret"))
+            .await
+            .unwrap();
+        let shot = oneplus_dir.path().join("camera_shot.jpg");
+        let shot_bytes = b"captured-directly-to-vivo-while-desktop-offline".to_vec();
+        tokio::fs::write(&shot, &shot_bytes).await.unwrap();
+        let uploaded = eng_oneplus
+            .upload_file(
+                &vivo_vol.id,
+                None,
+                &shot,
+                "image/jpeg",
+                EngineUploadOptions::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        // Sync directly from OnePlus -> Vivo without Desktop, and verify Vivo decrypts it!
+        let o_snap = eng_oneplus.store().export_catalog_snapshot().await.unwrap();
+        let vivo_remote = eng_oneplus
+            .store()
+            .export_providers_with_sync_keys()
+            .await
+            .unwrap()
+            .into_iter()
+            .find_map(|(_, _, cfg)| match serde_json::from_slice::<ProviderConfig>(&cfg).ok()? {
+                ProviderConfig::RemotePeer { base_url, auth_token, .. } if base_url == url_vivo => Some((base_url, auth_token)),
+                _ => None,
+            })
+            .unwrap();
+        let _ = client
+            .sync_with_desktop(&vivo_remote.0, &vivo_remote.1, o_snap, &[])
+            .await
+            .unwrap();
+        let vivo_out = vivo_dir.path().join("verified_shot.jpg");
+        eng_vivo
+            .download_file(uploaded.id, &vivo_out, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::read(&vivo_out).await.unwrap(), shot_bytes);
+
+        phone_shutdown.cancel();
     }
 }

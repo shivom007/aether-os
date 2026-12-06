@@ -24,6 +24,10 @@ import com.aetheros.nativebridge.PairedPeer
 import com.aetheros.nativebridge.RecoveryKitResult
 import com.aetheros.nativebridge.SyncResult
 import com.aetheros.nativebridge.VolumeHealth
+import com.aetheros.provider.AetherDocumentsProvider
+import com.aetheros.provider.SafMountStore
+import com.aetheros.sync.CameraBackupPreferences
+import com.aetheros.sync.CameraBackupWorker
 import com.aetheros.sync.TransferNotifications
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
@@ -40,8 +44,11 @@ import javax.inject.Singleton
 class VaultRepository @Inject constructor(
     @ApplicationContext private val context: Context,
     private val keyProvider: AndroidKeystoreKeyProvider,
-    private val biometricKeyStore: BiometricVaultKeyStore
+    private val biometricKeyStore: BiometricVaultKeyStore,
+    private val safMountStore: SafMountStore,
+    private val cameraBackupPrefs: CameraBackupPreferences
 ) {
+    val mountedVolumeIds: StateFlow<Set<String>> = safMountStore.mountedVolumeIds
     private val initLock = Any()
     @Volatile
     private var initialized = false
@@ -100,10 +107,15 @@ class VaultRepository @Inject constructor(
 
         if (tryPeerSync) {
             runCatching {
+                publishMobilePeerHost()
                 val st = AetherEngineJson.parseResult<DesktopStatus>(
                     AetherNativeBridge.nativeDesktopStatus()
                 ).getOrNull()
-                if (st?.paired == true && st.online) {
+                val hasPeerProviders = AetherEngineJson.parseWithType<List<EngineProvider>>(
+                    AetherNativeBridge.nativeListProviders(),
+                    AetherEngineJson.listProvidersType()
+                ).getOrElse { emptyList() }.any { it.kind == "peer" }
+                if (st?.paired == true || hasPeerProviders) {
                     AetherNativeBridge.nativeSyncWithDesktop()
                 }
             }
@@ -165,7 +177,11 @@ class VaultRepository @Inject constructor(
             val st = AetherEngineJson.parseResult<DesktopStatus>(
                 AetherNativeBridge.nativeDesktopStatus()
             ).getOrNull()
-            if (st?.paired == true) {
+            val hasPeerProviders = AetherEngineJson.parseWithType<List<EngineProvider>>(
+                AetherNativeBridge.nativeListProviders(),
+                AetherEngineJson.listProvidersType()
+            ).getOrElse { emptyList() }.any { it.kind == "peer" }
+            if (st?.paired == true || hasPeerProviders) {
                 AetherNativeBridge.nativeSyncWithDesktop()
             }
         }
@@ -245,6 +261,8 @@ class VaultRepository @Inject constructor(
                     rawKey.fill(0)
                 }
             }
+            AetherDocumentsProvider.notifyRootsChanged(context)
+            maybeTriggerCameraBackupOnUnlock(volumeId)
             reloadAllLocal()
         }
         res
@@ -259,6 +277,8 @@ class VaultRepository @Inject constructor(
                 AetherNativeBridge.nativeUnlockVolumeWithKey(volumeId, rawKey)
             )
             if (res.isSuccess) {
+                AetherDocumentsProvider.notifyRootsChanged(context)
+                maybeTriggerCameraBackupOnUnlock(volumeId)
                 reloadAllLocal()
             } else {
                 biometricKeyStore.deleteVolumeKey(volumeId)
@@ -269,11 +289,32 @@ class VaultRepository @Inject constructor(
         }
     }
 
+    fun toggleVaultMount(volumeId: String): Boolean {
+        val nowMounted = if (safMountStore.isMounted(volumeId)) {
+            safMountStore.unmount(volumeId)
+            false
+        } else {
+            safMountStore.mount(volumeId)
+            true
+        }
+        AetherDocumentsProvider.notifyRootsChanged(context)
+        return nowMounted
+    }
+
+    private fun maybeTriggerCameraBackupOnUnlock(volumeId: String) {
+        val cfg = cameraBackupPrefs.config.value
+        if (cfg.enabled && cfg.targetVolumeId == volumeId) {
+            CameraBackupWorker.runNow(context)
+        }
+    }
+
     suspend fun lockVolume(volumeId: String): Result<Boolean> = withContext(Dispatchers.IO) {
         ensureInitialized()
         val res = AetherEngineJson.parseResult<Boolean>(
             AetherNativeBridge.nativeLockVolume(volumeId)
         )
+        safMountStore.unmount(volumeId)
+        AetherDocumentsProvider.notifyRootsChanged(context)
         reloadAllLocal()
         res
     }
@@ -281,6 +322,8 @@ class VaultRepository @Inject constructor(
     suspend fun lockAll(): Result<Boolean> = withContext(Dispatchers.IO) {
         ensureInitialized()
         val res = AetherEngineJson.parseResult<Boolean>(AetherNativeBridge.nativeLockAll())
+        safMountStore.unmountAll()
+        AetherDocumentsProvider.notifyRootsChanged(context)
         reloadAllLocal()
         res
     }
@@ -289,6 +332,8 @@ class VaultRepository @Inject constructor(
         ensureInitialized()
         val res = AetherEngineJson.parseResult<Boolean>(AetherNativeBridge.nativeDeleteVolume(volumeId))
         if (res.isSuccess) {
+            safMountStore.unmount(volumeId)
+            AetherDocumentsProvider.notifyRootsChanged(context)
             triggerBackgroundPeerSyncIfOnline()
             reloadAllLocal()
         }
@@ -465,6 +510,50 @@ class VaultRepository @Inject constructor(
         }
     }
 
+    suspend fun uploadLocalFile(
+        volumeId: String,
+        parentId: Long?,
+        localFile: File,
+        mimeType: String,
+        deleteSourceAfter: Boolean = true
+    ): Result<EngineFile> = withContext(Dispatchers.IO) {
+        ensureInitialized()
+        val fileName = localFile.name
+        val notifId = nextTransferNotifId.incrementAndGet()
+        TransferNotifications.showTransferProgress(
+            context,
+            notifId,
+            "Encrypting capture",
+            fileName,
+            indeterminate = true
+        )
+        return@withContext try {
+            val res = AetherEngineJson.parseResult<EngineFile>(
+                AetherNativeBridge.nativeUploadFile(
+                    volumeId,
+                    parentId ?: -1L,
+                    localFile.absolutePath,
+                    mimeType
+                )
+            )
+            if (res.isSuccess) {
+                TransferNotifications.finishTransferNotification(context, notifId, "Encrypted capture saved", fileName, isError = false)
+                triggerBackgroundPeerSyncIfOnline()
+                reloadAllLocal()
+            } else {
+                TransferNotifications.finishTransferNotification(context, notifId, "Capture upload failed", res.exceptionOrNull()?.message ?: fileName, isError = true)
+            }
+            res
+        } catch (e: Exception) {
+            TransferNotifications.finishTransferNotification(context, notifId, "Capture upload failed", e.message ?: fileName, isError = true)
+            Result.failure(e)
+        } finally {
+            if (deleteSourceAfter) {
+                localFile.delete()
+            }
+        }
+    }
+
     suspend fun exportFileToUri(fileId: Long, destUri: Uri): Result<Boolean> = withContext(Dispatchers.IO) {
         ensureInitialized()
         val stageDir = File(context.cacheDir, "download_stage/${UUID.randomUUID()}")
@@ -553,6 +642,7 @@ class VaultRepository @Inject constructor(
             AetherNativeBridge.nativePairWithDesktop(pairingCode.trim(), deviceId, deviceName)
         )
         if (res.isSuccess) {
+            AetherDocumentsProvider.notifyRootsChanged(context)
             reloadAllLocal()
         }
         res
@@ -563,6 +653,7 @@ class VaultRepository @Inject constructor(
         publishMobilePeerHost()
         val res = AetherEngineJson.parseResult<SyncResult>(AetherNativeBridge.nativeSyncWithDesktop())
         if (res.isSuccess) {
+            AetherDocumentsProvider.notifyRootsChanged(context)
             reloadAllLocal()
         }
         res
@@ -614,6 +705,8 @@ class VaultRepository @Inject constructor(
             AetherNativeBridge.nativeRecoverVolume(volumeId, recoveryKey)
         )
         if (res.isSuccess) {
+            AetherDocumentsProvider.notifyRootsChanged(context)
+            maybeTriggerCameraBackupOnUnlock(volumeId)
             reloadAllLocal()
         }
         res

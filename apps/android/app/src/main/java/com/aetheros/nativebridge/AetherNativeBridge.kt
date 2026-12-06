@@ -181,6 +181,13 @@ data class VolumeHealth(
     @SerializedName("pending_shards") val pendingShards: Int = 0
 )
 
+data class SafStreamHandle(
+    val handle: Long = 0,
+    @SerializedName("file_name") val fileName: String = "",
+    @SerializedName("mime_type") val mimeType: String = "application/octet-stream",
+    @SerializedName("size_bytes") val sizeBytes: Long = 0
+)
+
 private data class Envelope<T>(
     val ok: Boolean = false,
     val data: T? = null,
@@ -312,4 +319,8 @@ object AetherNativeBridge {
     ): String
     external fun nativeSetFilePinned(fileId: Long, pinned: Boolean): String
     external fun nativeListPinnedFileIds(): String
+
+    external fun nativeOpenSafReadStream(fileId: Long): String
+    external fun nativeReadSafStreamRange(handle: Long, offset: Long, length: Int): ByteArray?
+    external fun nativeCloseSafReadStream(handle: Long): String
 }

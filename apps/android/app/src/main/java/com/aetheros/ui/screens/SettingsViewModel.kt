@@ -1,6 +1,7 @@
 package com.aetheros.ui.screens
 
 import android.content.Context
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.aetheros.data.VaultRepository
@@ -8,8 +9,12 @@ import com.aetheros.nativebridge.BiometricVaultKeyStore
 import com.aetheros.nativebridge.DesktopStatus
 import com.aetheros.nativebridge.EngineInfo
 import com.aetheros.nativebridge.EngineProvider
+import com.aetheros.nativebridge.EngineVolume
 import com.aetheros.nativebridge.GeneratedPairingCode
 import com.aetheros.nativebridge.PairedPeer
+import com.aetheros.sync.CameraBackupConfig
+import com.aetheros.sync.CameraBackupPreferences
+import com.aetheros.sync.CameraBackupWorker
 import com.aetheros.sync.PeerHostService
 import com.aetheros.ui.theme.AccentPreset
 import com.aetheros.ui.theme.AppearanceRepository
@@ -30,14 +35,17 @@ import javax.inject.Inject
 class SettingsViewModel @Inject constructor(
     private val appearanceRepo: AppearanceRepository,
     private val vaultRepository: VaultRepository,
-    private val biometricKeyStore: BiometricVaultKeyStore
+    private val biometricKeyStore: BiometricVaultKeyStore,
+    private val cameraBackupPrefs: CameraBackupPreferences
 ) : ViewModel() {
 
     val appearance: StateFlow<AppearanceSettings> = appearanceRepo.settings
     val providers: StateFlow<List<EngineProvider>> = vaultRepository.providers
+    val vaults: StateFlow<List<EngineVolume>> = vaultRepository.volumes
     val desktopStatus: StateFlow<DesktopStatus> = vaultRepository.desktopStatus
     val pairedPeers: StateFlow<List<PairedPeer>> = vaultRepository.pairedPeers
     val engineInfo: StateFlow<EngineInfo> = vaultRepository.engineInfo
+    val cameraBackupConfig: StateFlow<CameraBackupConfig> = cameraBackupPrefs.config
 
     private val _syncBusy = MutableStateFlow(false)
     val syncBusy: StateFlow<Boolean> = _syncBusy
@@ -124,6 +132,36 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
+    fun setCameraBackupEnabled(context: Context, enabled: Boolean) {
+        if (enabled && cameraBackupPrefs.config.value.targetVolumeId.isNullOrBlank()) {
+            val defaultVol = vaultRepository.volumes.value.firstOrNull { it.unlocked }
+                ?: vaultRepository.volumes.value.firstOrNull()
+            cameraBackupPrefs.setTargetVolumeId(defaultVol?.id)
+        }
+        cameraBackupPrefs.setEnabled(enabled)
+        if (enabled) {
+            CameraBackupWorker.scheduleWatcher(context)
+            CameraBackupWorker.runNow(context)
+        } else {
+            CameraBackupWorker.cancel(context)
+        }
+    }
+
+    fun setCameraBackupTargetVault(context: Context, volumeId: String) {
+        cameraBackupPrefs.setTargetVolumeId(volumeId)
+        if (cameraBackupPrefs.config.value.enabled) {
+            CameraBackupWorker.runNow(context)
+        }
+    }
+
+    fun backupCameraNow(context: Context) {
+        CameraBackupWorker.runNow(context)
+        _syncMessage.value = "Camera backup scheduled"
+    }
+
+    fun backedUpMediaUris(context: Context): List<Uri> =
+        CameraBackupWorker.queryBackedUpMediaUris(context, cameraBackupPrefs.uploadedMediaKeys())
+
     fun syncNow() {
         viewModelScope.launch {
             _syncBusy.value = true
@@ -133,7 +171,7 @@ class SettingsViewModel @Inject constructor(
             res.onSuccess { sr ->
                 _syncMessage.value = "Synced (${sr.volumesUpserted} vaults, ${sr.filesUpserted} files)"
             }.onFailure { err ->
-                _syncError.value = err.message ?: "Desktop unreachable over Tailscale"
+                _syncError.value = err.message ?: "No paired peers reachable over Tailscale"
             }
         }
     }

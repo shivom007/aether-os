@@ -139,19 +139,19 @@ impl RemotePeerProvider {
     }
 }
 
-fn map_status(status: StatusCode, context: &str) -> ProviderError {
+fn map_status(status: StatusCode, base_url: &str, context: &str) -> ProviderError {
     match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-            ProviderError::Auth(format!("desktop peer rejected token ({status})"))
+            ProviderError::Auth(format!("remote peer ({base_url}) rejected token ({status})"))
         }
         StatusCode::NOT_FOUND => ProviderError::NotFound(context.to_owned()),
         StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
             ProviderError::RateLimited {
                 retry_after_ms: Some(1_000),
-                message: format!("desktop peer busy ({status})"),
+                message: format!("remote peer ({base_url}) busy ({status})"),
             }
         }
-        other => ProviderError::Network(format!("desktop peer error {other} on {context}")),
+        other => ProviderError::Network(format!("remote peer ({base_url}) error {other} on {context}")),
     }
 }
 
@@ -198,11 +198,11 @@ impl StorageProvider for RemotePeerProvider {
         let resp = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-            res = req => res.map_err(|e| ProviderError::Network(format!("desktop peer unreachable: {e}")))?,
+            res = req => res.map_err(|e| ProviderError::Network(format!("remote peer ({}) unreachable: {e}", self.base_url)))?,
         };
 
         if !resp.status().is_success() {
-            return Err(map_status(resp.status(), shard_name));
+            return Err(map_status(resp.status(), &self.base_url, shard_name));
         }
 
         Ok(UploadReceipt {
@@ -231,11 +231,11 @@ impl StorageProvider for RemotePeerProvider {
         let resp = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-            res = builder.send() => res.map_err(|e| ProviderError::Network(format!("desktop peer unreachable: {e}")))?,
+            res = builder.send() => res.map_err(|e| ProviderError::Network(format!("remote peer ({}) unreachable: {e}", self.base_url)))?,
         };
 
         if !resp.status().is_success() {
-            return Err(map_status(resp.status(), provider_file_id));
+            return Err(map_status(resp.status(), &self.base_url, provider_file_id));
         }
 
         let is_encrypted = allow_enc
@@ -271,11 +271,11 @@ impl StorageProvider for RemotePeerProvider {
             .header(AUTHORIZATION, self.bearer())
             .send()
             .await
-            .map_err(|e| ProviderError::Network(format!("desktop peer unreachable: {e}")))?;
+            .map_err(|e| ProviderError::Network(format!("remote peer ({}) unreachable: {e}", self.base_url)))?;
         if resp.status().is_success() || resp.status() == StatusCode::NOT_FOUND {
             Ok(())
         } else {
-            Err(map_status(resp.status(), provider_file_id))
+            Err(map_status(resp.status(), &self.base_url, provider_file_id))
         }
     }
 
@@ -288,14 +288,14 @@ impl StorageProvider for RemotePeerProvider {
             .timeout(Duration::from_secs(3))
             .send()
             .await
-            .map_err(|e| ProviderError::Network(format!("desktop peer offline: {e}")))?;
+            .map_err(|e| ProviderError::Network(format!("remote peer ({}) offline: {e}", self.base_url)))?;
         let latency_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
         if resp.status().is_success() {
             Ok(HealthReport {
                 healthy: true,
                 latency_ms,
                 detail: Some(format!(
-                    "desktop peer #{} at {}",
+                    "remote peer #{} at {}",
                     self.remote_provider_id, self.base_url
                 )),
             })

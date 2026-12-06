@@ -1,9 +1,13 @@
 package com.aetheros.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -27,10 +31,12 @@ import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Upload
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -79,6 +85,8 @@ fun FileBrowserScreen(
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var pendingExportFile by remember { mutableStateOf<AetherItem.File?>(null) }
     var pendingDeleteItem by remember { mutableStateOf<AetherItem?>(null) }
+    var pendingCapture by remember { mutableStateOf<Triple<java.io.File, Uri, String>?>(null) }
+    var pendingCameraMode by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(volumeId) {
         viewModel.refreshLockState()
@@ -86,6 +94,76 @@ fun FileBrowserScreen(
 
     BackHandler(enabled = path.size > 1) {
         viewModel.navigateUp()
+    }
+
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { saved ->
+        val cap = pendingCapture
+        pendingCapture = null
+        if (cap != null) {
+            if (saved && cap.first.exists() && cap.first.length() > 0L) {
+                viewModel.uploadCapturedFile(cap.first, cap.third)
+            } else {
+                cap.first.delete()
+            }
+        }
+    }
+
+    val captureVideoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CaptureVideo()
+    ) { saved ->
+        val cap = pendingCapture
+        pendingCapture = null
+        if (cap != null) {
+            if (saved && cap.first.exists() && cap.first.length() > 0L) {
+                viewModel.uploadCapturedFile(cap.first, cap.third)
+            } else {
+                cap.first.delete()
+            }
+        }
+    }
+
+    fun startCameraCapture(mode: String) {
+        val dir = java.io.File(context.cacheDir, "capture_staging").apply { mkdirs() }
+        val ts = System.currentTimeMillis()
+        val (file, mime) = if (mode == "video") {
+            java.io.File(dir, "VID_$ts.mp4") to "video/mp4"
+        } else {
+            java.io.File(dir, "IMG_$ts.jpg") to "image/jpeg"
+        }
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.captureprovider",
+            file
+        )
+        pendingCapture = Triple(file, uri, mime)
+        if (mode == "video") {
+            captureVideoLauncher.launch(uri)
+        } else {
+            takePictureLauncher.launch(uri)
+        }
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val mode = pendingCameraMode
+        pendingCameraMode = null
+        if (granted && mode != null) {
+            startCameraCapture(mode)
+        }
+    }
+
+    fun launchCameraCapture(mode: String) {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            startCameraCapture(mode)
+        } else {
+            pendingCameraMode = mode
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
     }
 
     val uploadLauncher = rememberLauncherForActivityResult(
@@ -357,6 +435,33 @@ fun FileBrowserScreen(
                     Icon(Icons.Default.CreateNewFolder, contentDescription = null, modifier = Modifier.size(16.dp), tint = palette.text)
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("New folder", color = palette.text)
+                }
+            }
+
+            // Direct encrypted capture using system camera (bypasses Gallery / DCIM)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { launchCameraCapture("photo") },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(palette.cornerControl),
+                    border = BorderStroke(1.dp, palette.border)
+                ) {
+                    Icon(Icons.Default.PhotoCamera, contentDescription = null, modifier = Modifier.size(16.dp), tint = palette.accentText)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Take photo", color = palette.text)
+                }
+                OutlinedButton(
+                    onClick = { launchCameraCapture("video") },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(palette.cornerControl),
+                    border = BorderStroke(1.dp, palette.border)
+                ) {
+                    Icon(Icons.Default.Videocam, contentDescription = null, modifier = Modifier.size(16.dp), tint = palette.accentText)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Record video", color = palette.text)
                 }
             }
 

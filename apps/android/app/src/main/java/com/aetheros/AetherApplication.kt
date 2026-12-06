@@ -4,6 +4,8 @@ import android.app.Application
 import androidx.hilt.work.HiltWorkerFactory
 import androidx.work.Configuration
 import com.aetheros.nativebridge.BiometricVaultKeyStore
+import com.aetheros.sync.CameraBackupPreferences
+import com.aetheros.sync.CameraBackupWorker
 import com.aetheros.sync.PeerHostService
 import com.aetheros.sync.PeerSyncWorker
 import com.aetheros.sync.TransferNotifications
@@ -19,6 +21,9 @@ class AetherApplication : Application(), Configuration.Provider {
     @Inject
     lateinit var biometricKeyStore: BiometricVaultKeyStore
 
+    @Inject
+    lateinit var cameraBackupPrefs: CameraBackupPreferences
+
     override val workManagerConfiguration: Configuration
         get() = Configuration.Builder()
             .setWorkerFactory(workerFactory)
@@ -28,11 +33,12 @@ class AetherApplication : Application(), Configuration.Provider {
         super.onCreate()
         TransferNotifications.ensureChannels(this)
         PeerSyncWorker.schedulePeriodicSync(this)
+        if (cameraBackupPrefs.config.value.enabled) {
+            CameraBackupWorker.scheduleWatcher(this)
+        }
         if (biometricKeyStore.isPeerHostServiceEnabled) {
-            try {
+            runCatching {
                 PeerHostService.start(this)
-            } catch (_: Exception) {
-                biometricKeyStore.isPeerHostServiceEnabled = false
             }
         }
     }

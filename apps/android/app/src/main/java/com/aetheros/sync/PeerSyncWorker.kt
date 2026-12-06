@@ -22,8 +22,10 @@ class PeerSyncWorker @AssistedInject constructor(
     override suspend fun doWork(): Result {
         vaultRepository.ensureInitialized()
         vaultRepository.refreshPeerHostFromTailscale()
+        vaultRepository.refreshAll()
         val status = vaultRepository.refreshDesktopStatus()
-        if (!status.paired) {
+        val hasPeerProviders = vaultRepository.providers.value.any { it.kind == "peer" }
+        if (!status.paired && !hasPeerProviders) {
             return Result.success()
         }
         val syncRes = vaultRepository.syncWithDesktop()

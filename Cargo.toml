@@ -120,6 +120,14 @@ strip = "symbols"
 lto = "thin"
 codegen-units = 1
 
+# Keep line tables for workspace backtraces while stripping heavy third-party
+# PDB/debug symbols so `target/debug` stays compact across `cargo test` runs.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
 # Keep cryptographic, hashing & erasure crates fully optimized in dev builds so
 # AES-NI, PCLMULQDQ, AVX2 & Argon2id run at hardware speed during development.
 [profile.dev.package.aes]

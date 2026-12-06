@@ -35,6 +35,8 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.aetheros.nativebridge.BiometricVaultKeyStore
+import com.aetheros.sync.PeerHostService
 import com.aetheros.ui.screens.FileBrowserScreen
 import com.aetheros.ui.screens.HomeScreen
 import com.aetheros.ui.screens.ImageGalleryScreen
@@ -68,6 +70,9 @@ class MainActivity : FragmentActivity() {
     @Inject
     lateinit var appearanceRepository: AppearanceRepository
 
+    @Inject
+    lateinit var biometricKeyStore: BiometricVaultKeyStore
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -81,6 +86,13 @@ class MainActivity : FragmentActivity() {
                     AetherAppShell()
                 }
             }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (biometricKeyStore.isPeerHostServiceEnabled) {
+            runCatching { PeerHostService.start(this) }
         }
     }
 }
