@@ -18,6 +18,7 @@ import com.aetheros.nativebridge.EngineMediaStream
 import com.aetheros.nativebridge.EngineProvider
 import com.aetheros.nativebridge.EngineVolume
 import com.aetheros.nativebridge.GeneratedPairingCode
+import com.aetheros.nativebridge.OAuthAvailability
 import com.aetheros.nativebridge.OAuthStatusResult
 import com.aetheros.nativebridge.PairResult
 import com.aetheros.nativebridge.PairedPeer
@@ -77,6 +78,9 @@ class VaultRepository @Inject constructor(
 
     private val _oauthStatus = MutableStateFlow(OAuthStatusResult())
     val oauthStatus: StateFlow<OAuthStatusResult> = _oauthStatus
+
+    private val _oauthAvailability = MutableStateFlow(OAuthAvailability())
+    val oauthAvailability: StateFlow<OAuthAvailability> = _oauthAvailability
 
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error
@@ -156,6 +160,10 @@ class VaultRepository @Inject constructor(
         AetherEngineJson.parseResult<EngineInfo>(
             AetherNativeBridge.nativeEngineInfo()
         ).onSuccess { _engineInfo.value = it }
+
+        AetherEngineJson.parseResult<OAuthAvailability>(
+            AetherNativeBridge.nativeGetOAuthAvailability()
+        ).onSuccess { _oauthAvailability.value = it }
     }
 
     fun refreshPeerHostFromTailscale() {

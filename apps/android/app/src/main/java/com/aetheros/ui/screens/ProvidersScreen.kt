@@ -26,6 +26,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.aetheros.nativebridge.EngineProvider
+import com.aetheros.nativebridge.OAuthAvailability
 import com.aetheros.ui.components.CloudyCard
 import com.aetheros.ui.components.ConfirmDeleteDialog
 import com.aetheros.ui.components.StatusDot
@@ -40,6 +41,7 @@ fun ProvidersScreen(
     val context = LocalContext.current
     val providers by viewModel.providers.collectAsState()
     val oauthStatus by viewModel.oauthStatus.collectAsState()
+    val oauthAvailability by viewModel.oauthAvailability.collectAsState()
     val isBusy by viewModel.isBusy.collectAsState()
     val message by viewModel.message.collectAsState()
 
@@ -48,6 +50,7 @@ fun ProvidersScreen(
 
     if (showAddDialog) {
         AddProviderDialog(
+            oauthAvailability = oauthAvailability,
             onLinkLocal = { name, path ->
                 showAddDialog = false
                 viewModel.linkLocal(name, path)
@@ -234,6 +237,7 @@ fun ProvidersScreen(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AddProviderDialog(
+    oauthAvailability: OAuthAvailability,
     onLinkLocal: (displayName: String, rootPath: String) -> Unit,
     onLinkS3: (displayName: String, kind: String, endpoint: String, region: String, bucket: String, ak: String, sk: String, allowHttp: Boolean) -> Unit,
     onStartOAuth: (kind: String, clientId: String, clientSecret: String) -> Unit,
@@ -243,6 +247,7 @@ private fun AddProviderDialog(
     val context = LocalContext.current
     var selectedType by remember { mutableStateOf("gdrive") }
 
+    var useCustomOAuth by remember { mutableStateOf(false) }
     var clientId by remember { mutableStateOf("") }
     var clientSecret by remember { mutableStateOf("") }
 
@@ -257,6 +262,11 @@ private fun AddProviderDialog(
 
     var localName by remember { mutableStateOf("Phone folder") }
     var localPath by remember { mutableStateOf(java.io.File(context.filesDir, "extra_vault").absolutePath) }
+    val hasBuiltinOAuth = when (selectedType) {
+        "gdrive" -> oauthAvailability.googleDrive
+        "dropbox" -> oauthAvailability.dropbox
+        else -> false
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -294,28 +304,42 @@ private fun AddProviderDialog(
 
                 when (selectedType) {
                     "gdrive", "dropbox" -> {
-                        Text(
-                            "Or pair with Desktop in Settings to transfer your existing Google Drive or Dropbox session automatically.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = palette.fog
-                        )
-                        OutlinedTextField(
-                            value = clientId,
-                            onValueChange = { clientId = it },
-                            label = { Text("OAuth Client ID") },
-                            singleLine = true,
-                            shape = RoundedCornerShape(palette.cornerControl),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = clientSecret,
-                            onValueChange = { clientSecret = it },
-                            label = { Text("Client Secret (if required)") },
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
-                            shape = RoundedCornerShape(palette.cornerControl),
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                        if (hasBuiltinOAuth) {
+                            Text(
+                                "Sign in directly in your browser — no Client ID or secret needed.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.text
+                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(checked = useCustomOAuth, onCheckedChange = { useCustomOAuth = it })
+                                Text("Use custom OAuth app (advanced)", style = MaterialTheme.typography.bodySmall, color = palette.fog)
+                            }
+                        } else {
+                            Text(
+                                "No built-in OAuth app configured yet. Enter a custom Client ID or pair with Desktop in Settings to copy your session automatically.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.fog
+                            )
+                        }
+                        if (!hasBuiltinOAuth || useCustomOAuth) {
+                            OutlinedTextField(
+                                value = clientId,
+                                onValueChange = { clientId = it },
+                                label = { Text("OAuth Client ID") },
+                                singleLine = true,
+                                shape = RoundedCornerShape(palette.cornerControl),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = clientSecret,
+                                onValueChange = { clientSecret = it },
+                                label = { Text("Client Secret (if required)") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                shape = RoundedCornerShape(palette.cornerControl),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
                     }
                     "s3" -> {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -349,7 +373,14 @@ private fun AddProviderDialog(
             Button(
                 onClick = {
                     when (selectedType) {
-                        "gdrive", "dropbox" -> if (clientId.isNotBlank()) onStartOAuth(selectedType, clientId, clientSecret)
+                        "gdrive", "dropbox" -> {
+                            val canStartAuto = hasBuiltinOAuth && !useCustomOAuth
+                            if (canStartAuto) {
+                                onStartOAuth(selectedType, "", "")
+                            } else if (clientId.isNotBlank()) {
+                                onStartOAuth(selectedType, clientId, clientSecret)
+                            }
+                        }
                         "s3" -> if (s3Bucket.isNotBlank() && s3Ak.isNotBlank() && s3Sk.isNotBlank()) {
                             onLinkS3(s3Name, s3Flavor, s3Endpoint, s3Region, s3Bucket, s3Ak, s3Sk, s3AllowHttp)
                         }

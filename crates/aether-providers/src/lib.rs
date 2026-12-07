@@ -38,7 +38,9 @@ pub use iroh_transport::{
 };
 pub use local::{validate_shard_name, LocalFsProvider};
 pub use oauth::{
-    exchange_oauth_code, start_pkce_loopback, OAuthFlowHandle, OAuthProviderKind, PkceChallenge,
+    builtin_oauth_credentials, exchange_oauth_code, has_builtin_oauth_credentials,
+    resolve_oauth_client_credentials, start_pkce_loopback, OAuthFlowHandle, OAuthProviderKind,
+    PkceChallenge,
 };
 pub use remote_peer::{
     open_peer_transport_blob, seal_peer_transport_blob, RemotePeerProvider,

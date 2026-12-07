@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.aetheros.data.VaultRepository
 import com.aetheros.nativebridge.EngineProvider
+import com.aetheros.nativebridge.OAuthAvailability
 import com.aetheros.nativebridge.OAuthStatusResult
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.delay
@@ -19,6 +20,7 @@ class ProvidersViewModel @Inject constructor(
 
     val providers: StateFlow<List<EngineProvider>> = vaultRepo.providers
     val oauthStatus: StateFlow<OAuthStatusResult> = vaultRepo.oauthStatus
+    val oauthAvailability: StateFlow<OAuthAvailability> = vaultRepo.oauthAvailability
 
     private val _isBusy = MutableStateFlow(false)
     val isBusy: StateFlow<Boolean> = _isBusy

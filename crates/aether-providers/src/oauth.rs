@@ -23,6 +23,77 @@ pub enum OAuthProviderKind {
     Dropbox,
 }
 
+fn non_empty_trimmed(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn env_or_compiled(runtime_key: &str, compiled: Option<&'static str>) -> Option<String> {
+    if let Ok(v) = std::env::var(runtime_key) {
+        if let Some(clean) = non_empty_trimmed(Some(&v)) {
+            return Some(clean);
+        }
+    }
+    non_empty_trimmed(compiled)
+}
+
+/// Resolve built-in OAuth app credentials (`client_id`, optional `client_secret`) from
+/// runtime environment variables or compile-time release defaults (`option_env!`).
+pub fn builtin_oauth_credentials(provider: OAuthProviderKind) -> Option<(String, Option<String>)> {
+    match provider {
+        OAuthProviderKind::GoogleDrive => {
+            let client_id = env_or_compiled(
+                "AETHER_GOOGLE_CLIENT_ID",
+                option_env!("AETHER_GOOGLE_CLIENT_ID"),
+            )?;
+            let client_secret = env_or_compiled(
+                "AETHER_GOOGLE_CLIENT_SECRET",
+                option_env!("AETHER_GOOGLE_CLIENT_SECRET"),
+            );
+            Some((client_id, client_secret))
+        }
+        OAuthProviderKind::Dropbox => {
+            let client_id = env_or_compiled(
+                "AETHER_DROPBOX_CLIENT_ID",
+                option_env!("AETHER_DROPBOX_CLIENT_ID"),
+            )?;
+            let client_secret = env_or_compiled(
+                "AETHER_DROPBOX_CLIENT_SECRET",
+                option_env!("AETHER_DROPBOX_CLIENT_SECRET"),
+            );
+            Some((client_id, client_secret))
+        }
+    }
+}
+
+/// Returns `true` when built-in or runtime-env OAuth app credentials exist for `provider`.
+pub fn has_builtin_oauth_credentials(provider: OAuthProviderKind) -> bool {
+    builtin_oauth_credentials(provider).is_some()
+}
+
+/// Resolve effective OAuth `(client_id, client_secret)` using an explicit user override first,
+/// otherwise built-in/runtime defaults.
+pub fn resolve_oauth_client_credentials(
+    provider: OAuthProviderKind,
+    override_client_id: Option<&str>,
+    override_client_secret: Option<&str>,
+) -> Result<(String, Option<String>), ProviderError> {
+    if let Some(cid) = non_empty_trimmed(override_client_id) {
+        return Ok((cid, non_empty_trimmed(override_client_secret)));
+    }
+    if let Some(builtin) = builtin_oauth_credentials(provider) {
+        return Ok(builtin);
+    }
+    let (label, env_hint) = match provider {
+        OAuthProviderKind::GoogleDrive => ("Google Drive", "AETHER_GOOGLE_CLIENT_ID"),
+        OAuthProviderKind::Dropbox => ("Dropbox", "AETHER_DROPBOX_CLIENT_ID"),
+    };
+    Err(ProviderError::InvalidConfig(format!(
+        "No built-in {label} OAuth app is configured in this build. Enter a custom Client ID or set {env_hint}."
+    )))
+}
+
 /// Generated PKCE S256 verifier, challenge, and CSRF state.
 #[derive(Debug, Clone)]
 pub struct PkceChallenge {
@@ -280,4 +351,41 @@ pub async fn exchange_oauth_code(
             expiry,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_override_takes_precedence_and_trims() {
+        let (cid, sec) = resolve_oauth_client_credentials(
+            OAuthProviderKind::Dropbox,
+            Some("  my-dropbox-app  "),
+            Some("   "),
+        )
+        .unwrap();
+        assert_eq!(cid, "my-dropbox-app");
+        assert!(sec.is_none());
+
+        let (cid2, sec2) = resolve_oauth_client_credentials(
+            OAuthProviderKind::GoogleDrive,
+            Some("my-google-app"),
+            Some("  secret-val "),
+        )
+        .unwrap();
+        assert_eq!(cid2, "my-google-app");
+        assert_eq!(sec2.as_deref(), Some("secret-val"));
+    }
+
+    #[test]
+    fn empty_override_without_builtin_reports_helpful_error() {
+        // When neither env/compile-time creds nor overrides exist, return InvalidConfig.
+        if !has_builtin_oauth_credentials(OAuthProviderKind::Dropbox) {
+            let err = resolve_oauth_client_credentials(OAuthProviderKind::Dropbox, Some("  "), None)
+                .unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("AETHER_DROPBOX_CLIENT_ID"), "got: {msg}");
+        }
+    }
 }

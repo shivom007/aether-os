@@ -120,6 +120,11 @@ data class OAuthStatusResult(
     @SerializedName("authorize_url") val authorizeUrl: String? = null
 )
 
+data class OAuthAvailability(
+    @SerializedName("google_drive") val googleDrive: Boolean = false,
+    val dropbox: Boolean = false
+)
+
 data class PairResult(
     @SerializedName("peer_url") val peerUrl: String = "",
     @SerializedName("desktop_name") val desktopName: String = "",
@@ -309,6 +314,7 @@ object AetherNativeBridge {
         secretKey: String,
         allowHttp: Boolean
     ): String
+    external fun nativeGetOAuthAvailability(): String
     external fun nativeStartOAuth(kind: String, clientId: String, clientSecret: String): String
     external fun nativePollOAuthStatus(): String
     external fun nativeProbeProviders(): String

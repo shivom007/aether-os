@@ -16,6 +16,10 @@ jobs:
         shell: pwsh
         env:
           WINDOWS_SIGN_THUMBPRINT: ${{ secrets.WINDOWS_SIGN_THUMBPRINT }}
+          AETHER_GOOGLE_CLIENT_ID: ${{ secrets.AETHER_GOOGLE_CLIENT_ID }}
+          AETHER_GOOGLE_CLIENT_SECRET: ${{ secrets.AETHER_GOOGLE_CLIENT_SECRET }}
+          AETHER_DROPBOX_CLIENT_ID: ${{ secrets.AETHER_DROPBOX_CLIENT_ID }}
+          AETHER_DROPBOX_CLIENT_SECRET: ${{ secrets.AETHER_DROPBOX_CLIENT_SECRET }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_THUMBPRINT)) {
             Write-Host "::notice::WINDOWS_SIGN_THUMBPRINT secret not set; skipping unsigned Windows CI package so locally signed release binaries remain intact."
@@ -34,6 +38,10 @@ jobs:
         shell: pwsh
         env:
           WINDOWS_SIGN_THUMBPRINT: ${{ secrets.WINDOWS_SIGN_THUMBPRINT }}
+          AETHER_GOOGLE_CLIENT_ID: ${{ secrets.AETHER_GOOGLE_CLIENT_ID }}
+          AETHER_GOOGLE_CLIENT_SECRET: ${{ secrets.AETHER_GOOGLE_CLIENT_SECRET }}
+          AETHER_DROPBOX_CLIENT_ID: ${{ secrets.AETHER_DROPBOX_CLIENT_ID }}
+          AETHER_DROPBOX_CLIENT_SECRET: ${{ secrets.AETHER_DROPBOX_CLIENT_SECRET }}
         run: |
           $ver = ($env:GITHUB_REF_NAME -replace '^v', '')
           if ($ver -notmatch '^[0-9]') { $ver = '0.1.0' }
@@ -56,6 +64,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build Linux release packages
+        env:
+          AETHER_GOOGLE_CLIENT_ID: ${{ secrets.AETHER_GOOGLE_CLIENT_ID }}
+          AETHER_GOOGLE_CLIENT_SECRET: ${{ secrets.AETHER_GOOGLE_CLIENT_SECRET }}
+          AETHER_DROPBOX_CLIENT_ID: ${{ secrets.AETHER_DROPBOX_CLIENT_ID }}
+          AETHER_DROPBOX_CLIENT_SECRET: ${{ secrets.AETHER_DROPBOX_CLIENT_SECRET }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           if [[ ! "$VERSION" =~ ^[0-9] ]]; then
@@ -77,6 +90,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build macOS DMG
+        env:
+          AETHER_GOOGLE_CLIENT_ID: ${{ secrets.AETHER_GOOGLE_CLIENT_ID }}
+          AETHER_GOOGLE_CLIENT_SECRET: ${{ secrets.AETHER_GOOGLE_CLIENT_SECRET }}
+          AETHER_DROPBOX_CLIENT_ID: ${{ secrets.AETHER_DROPBOX_CLIENT_ID }}
+          AETHER_DROPBOX_CLIENT_SECRET: ${{ secrets.AETHER_DROPBOX_CLIENT_SECRET }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           if [[ ! "$VERSION" =~ ^[0-9] ]]; then
@@ -141,6 +159,10 @@ jobs:
           AETHER_KEYSTORE_PASS: ${{ secrets.AETHER_KEYSTORE_PASS }}
           AETHER_KEY_ALIAS: ${{ secrets.AETHER_KEY_ALIAS }}
           AETHER_KEY_PASS: ${{ secrets.AETHER_KEY_PASS }}
+          AETHER_GOOGLE_CLIENT_ID: ${{ secrets.AETHER_GOOGLE_CLIENT_ID }}
+          AETHER_GOOGLE_CLIENT_SECRET: ${{ secrets.AETHER_GOOGLE_CLIENT_SECRET }}
+          AETHER_DROPBOX_CLIENT_ID: ${{ secrets.AETHER_DROPBOX_CLIENT_ID }}
+          AETHER_DROPBOX_CLIENT_SECRET: ${{ secrets.AETHER_DROPBOX_CLIENT_SECRET }}
         run: |
           chmod +x apps/android/gradlew apps/android/packaging/build-android-release.sh
           ./apps/android/packaging/build-android-release.sh

@@ -5,6 +5,7 @@ import com.aetheros.nativebridge.BiometricVaultKeyStore
 import com.aetheros.nativebridge.DesktopStatus
 import com.aetheros.nativebridge.EngineProvider
 import com.aetheros.nativebridge.EngineVolume
+import com.aetheros.nativebridge.OAuthAvailability
 import com.aetheros.nativebridge.SafWriteHandle
 import com.aetheros.nativebridge.VolumeHealth
 import com.aetheros.ui.screens.calculateImageSampleSize
@@ -115,5 +116,14 @@ class AetherCoreUnitTest {
         assertEquals("Peer storage (P2P)", health.providers[0].kindLabel)
         assertEquals(18L, health.providers[0].latencyMs)
         assertEquals("Google Drive", health.providers[1].kindLabel)
+    }
+
+    @Test
+    fun parsesOAuthAvailabilityEnvelope() {
+        val avail = AetherEngineJson.parseResult<OAuthAvailability>(
+            """{"ok":true,"data":{"google_drive":true,"dropbox":false}}"""
+        ).getOrThrow()
+        assertTrue(avail.googleDrive)
+        assertFalse(avail.dropbox)
     }
 }

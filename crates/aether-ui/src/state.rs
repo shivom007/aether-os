@@ -296,6 +296,10 @@ pub struct AppState {
     pub vault_health: HashMap<VolumeId, VolumeHealthSummary>,
     /// Cached flag indicating whether each vault has a stored recovery kit.
     pub recovery_kit_known: HashMap<VolumeId, bool>,
+    /// True when Google Drive 1-click OAuth credentials are available.
+    pub builtin_oauth_gdrive: bool,
+    /// True when Dropbox 1-click OAuth credentials are available.
+    pub builtin_oauth_dropbox: bool,
     appearance_path: Option<PathBuf>,
     last_frame_instant: Option<Instant>,
     next_toast_id: u64,
@@ -620,6 +624,8 @@ impl AppState {
             pinned_file_ids: HashSet::new(),
             vault_health: HashMap::new(),
             recovery_kit_known: HashMap::new(),
+            builtin_oauth_gdrive: false,
+            builtin_oauth_dropbox: false,
             appearance_path,
             last_frame_instant: None,
             next_toast_id: 1,
@@ -1338,11 +1344,23 @@ impl AppState {
                 Task::none()
             }
             Message::OpenOAuthModal(provider) => {
-                self.modal = Modal::StartOAuth {
-                    provider,
-                    client_id: String::new(),
-                    client_secret: String::new(),
+                let has_auto = match provider {
+                    UiOAuthKind::GoogleDrive => self.builtin_oauth_gdrive,
+                    UiOAuthKind::Dropbox => self.builtin_oauth_dropbox,
                 };
+                if has_auto {
+                    self.send_cmd(UiCommand::StartOAuthLink {
+                        provider,
+                        client_id: String::new(),
+                        client_secret: None,
+                    });
+                } else {
+                    self.modal = Modal::StartOAuth {
+                        provider,
+                        client_id: String::new(),
+                        client_secret: String::new(),
+                    };
+                }
                 Task::none()
             }
             Message::OAuthClientIdChanged(v) => {
@@ -1364,7 +1382,11 @@ impl AppState {
                     client_secret,
                 } = &self.modal
                 {
-                    if client_id.trim().is_empty() {
+                    let has_auto = match provider {
+                        UiOAuthKind::GoogleDrive => self.builtin_oauth_gdrive,
+                        UiOAuthKind::Dropbox => self.builtin_oauth_dropbox,
+                    };
+                    if client_id.trim().is_empty() && !has_auto {
                         self.push_toast(UiToastLevel::Warning, "OAuth Client ID is required.");
                         return Task::none();
                     }
@@ -1938,6 +1960,13 @@ impl AppState {
                     }
                     UiEvent::MetricsLoaded(txt) => {
                         self.metrics_text = txt;
+                    }
+                    UiEvent::OAuthAvailability {
+                        google_drive,
+                        dropbox,
+                    } => {
+                        self.builtin_oauth_gdrive = google_drive;
+                        self.builtin_oauth_dropbox = dropbox;
                     }
                     UiEvent::OAuthUrlReady {
                         provider_name,

@@ -713,4 +713,37 @@ mod tests {
         let _ = state.update(Message::OpenVaultDetails(missing_ent_id.clone()));
         assert!(views::volumes::details_drawer(&state, &missing_ent_id).is_some());
     }
+
+    #[test]
+    fn oauth_availability_triggers_one_click_or_falls_back_to_modal() {
+        use crate::bridge::UiOAuthKind;
+
+        let (mut state, mut rx) = test_app();
+        let _ = state.update(Message::EngineEvent(Box::new(UiEvent::OAuthAvailability {
+            google_drive: true,
+            dropbox: false,
+        })));
+
+        // Google Drive available -> 1-click OAuth start without modal
+        let _ = state.update(Message::OpenOAuthModal(UiOAuthKind::GoogleDrive));
+        assert!(matches!(state.modal, Modal::None));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            UiCommand::StartOAuthLink {
+                provider: UiOAuthKind::GoogleDrive,
+                client_id,
+                ..
+            } if client_id.is_empty()
+        ));
+
+        // Dropbox unavailable -> opens custom OAuth modal
+        let _ = state.update(Message::OpenOAuthModal(UiOAuthKind::Dropbox));
+        assert!(matches!(
+            state.modal,
+            Modal::StartOAuth {
+                provider: UiOAuthKind::Dropbox,
+                ..
+            }
+        ));
+    }
 }

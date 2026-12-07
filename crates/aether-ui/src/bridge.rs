@@ -534,6 +534,13 @@ pub enum UiEvent {
     FileDetailsLoaded(Box<UiFileDetails>),
     /// Provider list & health loaded.
     ProvidersLoaded(Vec<UiProviderView>),
+    /// Whether built-in or reusable OAuth app credentials are available for 1-click linking.
+    OAuthAvailability {
+        /// True when Google Drive can be connected without entering a manual Client ID.
+        google_drive: bool,
+        /// True when Dropbox can be connected without entering a manual Client ID.
+        dropbox: bool,
+    },
     /// Durable job summary & recent rows loaded.
     JobsLoaded {
         /// Aggregate counts.

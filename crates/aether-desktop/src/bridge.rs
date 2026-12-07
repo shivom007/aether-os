@@ -12,7 +12,8 @@ use aether_engine::{
 };
 use aether_media::{NativeMediaSession, PlayerCommand};
 use aether_providers::{
-    exchange_oauth_code, start_pkce_loopback, OAuthProviderKind, ProviderConfig,
+    exchange_oauth_code, has_builtin_oauth_credentials, resolve_oauth_client_credentials,
+    start_pkce_loopback, OAuthProviderKind, ProviderConfig,
 };
 use aether_vfs::MountManager;
 use tokio::sync::{mpsc, watch};
@@ -284,7 +285,62 @@ async fn push_volumes(engine: &AetherEngine, evt_tx: &mpsc::UnboundedSender<UiEv
     }
 }
 
+async fn find_existing_oauth_creds(
+    engine: &AetherEngine,
+    kind: ProviderKind,
+) -> Option<(String, Option<String>)> {
+    let list = engine.store().list_providers().await.ok()?;
+    for row in list {
+        if row.provider_kind != kind {
+            continue;
+        }
+        let Ok((_, cfg_bytes)) = engine.store().get_provider_with_config(row.id).await else {
+            continue;
+        };
+        if let Ok(cfg) = serde_json::from_slice::<ProviderConfig>(&cfg_bytes) {
+            match (kind, cfg) {
+                (
+                    ProviderKind::Gdrive,
+                    ProviderConfig::GoogleDrive {
+                        client_id,
+                        client_secret,
+                        ..
+                    },
+                )
+                | (
+                    ProviderKind::Dropbox,
+                    ProviderConfig::Dropbox {
+                        client_id,
+                        client_secret,
+                        ..
+                    },
+                ) if !client_id.trim().is_empty() => {
+                    return Some((client_id, client_secret));
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+async fn push_oauth_availability(engine: &AetherEngine, evt_tx: &mpsc::UnboundedSender<UiEvent>) {
+    let google_drive = has_builtin_oauth_credentials(OAuthProviderKind::GoogleDrive)
+        || find_existing_oauth_creds(engine, ProviderKind::Gdrive)
+            .await
+            .is_some();
+    let dropbox = has_builtin_oauth_credentials(OAuthProviderKind::Dropbox)
+        || find_existing_oauth_creds(engine, ProviderKind::Dropbox)
+            .await
+            .is_some();
+    let _ = evt_tx.send(UiEvent::OAuthAvailability {
+        google_drive,
+        dropbox,
+    });
+}
+
 async fn push_providers(engine: &AetherEngine, evt_tx: &mpsc::UnboundedSender<UiEvent>) {
+    push_oauth_availability(engine, evt_tx).await;
     match engine.store().list_providers().await {
         Ok(list) => {
             let views = list
@@ -706,15 +762,42 @@ async fn handle_command(
             client_id,
             client_secret,
         } => {
-            let oauth_kind = match provider {
-                UiOAuthKind::GoogleDrive => OAuthProviderKind::GoogleDrive,
-                UiOAuthKind::Dropbox => OAuthProviderKind::Dropbox,
+            let (oauth_kind, provider_kind, provider_name) = match provider {
+                UiOAuthKind::GoogleDrive => (
+                    OAuthProviderKind::GoogleDrive,
+                    ProviderKind::Gdrive,
+                    "Google Drive",
+                ),
+                UiOAuthKind::Dropbox => (
+                    OAuthProviderKind::Dropbox,
+                    ProviderKind::Dropbox,
+                    "Dropbox",
+                ),
             };
-            let provider_name = match provider {
-                UiOAuthKind::GoogleDrive => "Google Drive",
-                UiOAuthKind::Dropbox => "Dropbox",
+            let resolved = match resolve_oauth_client_credentials(
+                oauth_kind,
+                Some(client_id.as_str()),
+                client_secret.as_deref(),
+            ) {
+                Ok(pair) => Ok(pair),
+                Err(err) => {
+                    if let Some(existing) =
+                        find_existing_oauth_creds(engine, provider_kind).await
+                    {
+                        Ok(existing)
+                    } else {
+                        Err(err)
+                    }
+                }
             };
-            match start_pkce_loopback(oauth_kind, &client_id).await {
+            let (resolved_id, resolved_secret) = match resolved {
+                Ok(pair) => pair,
+                Err(e) => {
+                    send_err(evt_tx, e.to_string());
+                    return;
+                }
+            };
+            match start_pkce_loopback(oauth_kind, &resolved_id).await {
                 Ok(handle) => {
                     let _ = evt_tx.send(UiEvent::OAuthUrlReady {
                         provider_name: provider_name.to_owned(),
@@ -727,8 +810,8 @@ async fn handle_command(
                             Ok(code) => {
                                 match exchange_oauth_code(
                                     oauth_kind,
-                                    &client_id,
-                                    client_secret.as_deref(),
+                                    &resolved_id,
+                                    resolved_secret.as_deref(),
                                     &code,
                                     &handle.pkce.code_verifier,
                                     &handle.redirect_uri,
@@ -736,12 +819,8 @@ async fn handle_command(
                                 .await
                                 {
                                     Ok(cfg) => {
-                                        let kind = match provider {
-                                            UiOAuthKind::GoogleDrive => ProviderKind::Gdrive,
-                                            UiOAuthKind::Dropbox => ProviderKind::Dropbox,
-                                        };
                                         if let Err(e) = engine_c
-                                            .add_provider(kind, provider_name, &cfg)
+                                            .add_provider(provider_kind, provider_name, &cfg)
                                             .await
                                         {
                                             send_err(&evt_c, e.to_string());

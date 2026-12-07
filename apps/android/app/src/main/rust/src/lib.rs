@@ -15,11 +15,11 @@ use aether_domain::{JobStatus, JobType, ProviderKind, VolumeId, VolumeKind};
 use aether_engine::{AetherEngine, TransferKind, TransferStage, UploadOptions};
 use aether_media::{AetherSeekableStream, LocalRangeBridge};
 use aether_providers::{
-    bytes_to_stream, exchange_oauth_code, is_loopback_endpoint_url, open_peer_transport_blob,
-    seal_peer_transport_blob, set_global_iroh_endpoint, start_pkce_loopback, validate_endpoint_url,
-    validate_shard_name, IrohPeerEndpoint, LocalFsProvider, OAuthProviderKind, PeerTlsIdentity,
-    ProviderConfig, ProviderError, StorageProvider, PEER_BLOB_ACCEPT_ENC_HEADER,
-    PEER_BLOB_ENC_HEADER,
+    bytes_to_stream, exchange_oauth_code, has_builtin_oauth_credentials, is_loopback_endpoint_url,
+    open_peer_transport_blob, resolve_oauth_client_credentials, seal_peer_transport_blob,
+    set_global_iroh_endpoint, start_pkce_loopback, validate_endpoint_url, validate_shard_name,
+    IrohPeerEndpoint, LocalFsProvider, OAuthProviderKind, PeerTlsIdentity, ProviderConfig,
+    ProviderError, StorageProvider, PEER_BLOB_ACCEPT_ENC_HEADER, PEER_BLOB_ENC_HEADER,
 };
 use aether_store::{CatalogSnapshot, MemorySecretStore, PeerConfigRecord, SyncPairedDeviceEntry};
 use aether_sync::{
@@ -420,6 +420,12 @@ struct DesktopStatusDto {
     last_sync_at: Option<String>,
     online: bool,
     latency_ms: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct OAuthAvailabilityDto {
+    google_drive: bool,
+    dropbox: bool,
 }
 
 #[derive(Serialize)]
@@ -2060,6 +2066,81 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeL
     finish_json_result(&mut env, res)
 }
 
+async fn find_existing_mobile_oauth_creds(
+    engine: &AetherEngine,
+    kind: ProviderKind,
+) -> Option<(String, Option<String>)> {
+    let list = engine.store().list_providers().await.ok()?;
+    for row in list {
+        if row.provider_kind != kind {
+            continue;
+        }
+        let Ok((_, cfg_bytes)) = engine.store().get_provider_with_config(row.id).await else {
+            continue;
+        };
+        if let Ok(cfg) = serde_json::from_slice::<ProviderConfig>(&cfg_bytes) {
+            match (kind, cfg) {
+                (
+                    ProviderKind::Gdrive,
+                    ProviderConfig::GoogleDrive {
+                        client_id,
+                        client_secret,
+                        ..
+                    },
+                )
+                | (
+                    ProviderKind::Dropbox,
+                    ProviderConfig::Dropbox {
+                        client_id,
+                        client_secret,
+                        ..
+                    },
+                ) if !client_id.trim().is_empty() => {
+                    return Some((client_id, client_secret));
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeGetOAuthAvailability<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    let res: Result<OAuthAvailabilityDto, String> = (|| {
+        let builtin_g = has_builtin_oauth_credentials(OAuthProviderKind::GoogleDrive);
+        let builtin_d = has_builtin_oauth_credentials(OAuthProviderKind::Dropbox);
+        if builtin_g && builtin_d {
+            return Ok(OAuthAvailabilityDto {
+                google_drive: true,
+                dropbox: true,
+            });
+        }
+        let (engine, _, _, _) = get_engine_snapshot()?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            let google_drive = builtin_g
+                || find_existing_mobile_oauth_creds(&engine, ProviderKind::Gdrive)
+                    .await
+                    .is_some();
+            let dropbox = builtin_d
+                || find_existing_mobile_oauth_creds(&engine, ProviderKind::Dropbox)
+                    .await
+                    .is_some();
+            Ok(OAuthAvailabilityDto {
+                google_drive,
+                dropbox,
+            })
+        })
+    })();
+    finish_json_result(&mut env, res)
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeStartOAuth<'local>(
     mut env: JNIEnv<'local>,
@@ -2072,10 +2153,6 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeS
         let kind_str = read_jstring(&mut env, &kind, "kind")?;
         let client_id = read_jstring(&mut env, &client_id, "clientId")?;
         let client_secret = read_jstring(&mut env, &client_secret, "clientSecret")?;
-        let secret_opt = {
-            let s = client_secret.trim().to_owned();
-            if s.is_empty() { None } else { Some(s) }
-        };
         let (oauth_kind, provider_kind, provider_name) =
             if kind_str.eq_ignore_ascii_case("dropbox") {
                 (OAuthProviderKind::Dropbox, ProviderKind::Dropbox, "Dropbox")
@@ -2090,7 +2167,17 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeS
         let (engine, _, oauth_status, _) = get_engine_snapshot()?;
         let rt = runtime()?;
         rt.block_on(async {
-            let handle = start_pkce_loopback(oauth_kind, client_id.trim())
+            let (cid, secret_opt) = match resolve_oauth_client_credentials(
+                oauth_kind,
+                Some(client_id.as_str()),
+                Some(client_secret.as_str()),
+            ) {
+                Ok(pair) => pair,
+                Err(err) => find_existing_mobile_oauth_creds(&engine, provider_kind)
+                    .await
+                    .ok_or_else(|| err.to_string())?,
+            };
+            let handle = start_pkce_loopback(oauth_kind, &cid)
                 .await
                 .map_err(|e| e.to_string())?;
             let url = handle.authorize_url.clone();
@@ -2104,7 +2191,6 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeS
             }
 
             let status_c = Arc::clone(&oauth_status);
-            let cid = client_id.trim().to_owned();
             tokio::spawn(async move {
                 let outcome = match handle.wait_for_code.await {
                     Ok(code) => {
