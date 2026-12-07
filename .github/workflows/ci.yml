@@ -89,10 +89,17 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Install Android NDK 30.0.14904198 & CMake
-        uses: android-actions/setup-android@v3
-      - run: |
-          sdkmanager "ndk;30.0.14904198"
+      - name: Install Android NDK 30.0.14904198
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name sdkmanager | sort -V | tail -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found under $SDK_ROOT/cmdline-tools" >&2
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;30.0.14904198"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
 
       - name: Install Rust & Android targets
         uses: dtolnay/rust-toolchain@stable

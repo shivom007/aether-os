@@ -417,8 +417,10 @@ pub fn clear_clipboard_if_matches_sha256(expected_sha256: &[u8; 32]) {
                     if !ptr.is_null() {
                         let raw = core::slice::from_raw_parts(ptr.cast::<u8>(), byte_len);
                         let u16s: Vec<u16> = raw
-                            .chunks_exact(2)
-                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|&c| u16::from_le_bytes(c))
                             .take_while(|&w| w != 0)
                             .collect();
                         let txt = String::from_utf16_lossy(&u16s);

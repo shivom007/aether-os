@@ -1038,11 +1038,8 @@ fn render_status_frame(
     let mut rgba = vec![0u8; w * h * 4];
 
     // Dark telemetry background
-    for px in rgba.chunks_exact_mut(4) {
-        px[0] = 14;
-        px[1] = 20;
-        px[2] = 32;
-        px[3] = 255;
+    for px in rgba.as_chunks_mut::<4>().0 {
+        *px = [14, 20, 32, 255];
     }
 
     // Equalizer bars centered vertically

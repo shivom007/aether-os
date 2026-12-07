@@ -107,10 +107,18 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - uses: android-actions/setup-android@v3
+      - name: Install Android NDK 30.0.14904198
         if: steps.check_signing.outputs.has_keystore == 'true'
-      - if: steps.check_signing.outputs.has_keystore == 'true'
-        run: sdkmanager "ndk;30.0.14904198"
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name sdkmanager | sort -V | tail -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found under $SDK_ROOT/cmdline-tools" >&2
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "ndk;30.0.14904198"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         if: steps.check_signing.outputs.has_keystore == 'true'
         with:
@@ -153,6 +161,7 @@ jobs:
       - name: Attach assets to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
           shopt -s nullglob globstar
@@ -168,6 +177,6 @@ jobs:
             echo "::notice::No release assets produced by CI jobs for $TAG."
             exit 0
           fi
-          gh release view "$TAG" >/dev/null 2>&1 || \
-            gh release create "$TAG" --title "Aether OS $TAG" --generate-notes
-          gh release upload "$TAG" "${files[@]}" --clobber
+          gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "$GH_REPO" --title "Aether OS $TAG" --generate-notes
+          gh release upload "$TAG" "${files[@]}" --repo "$GH_REPO" --clobber
