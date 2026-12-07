@@ -140,7 +140,8 @@ mod tests {
     fn idle_tracking() {
         let mut key = UnlockedVolumeKey::new(VolumeId::new(), [1; KEY_LEN], "fp".into());
         assert!(!key.is_idle_expired(Duration::from_secs(3600)));
-        assert!(key.is_idle_expired(Duration::from_nanos(1)));
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(key.is_idle_expired(Duration::from_millis(1)));
         key.touch();
         assert!(!key.is_idle_expired(Duration::from_secs(3600)));
     }
