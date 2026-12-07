@@ -22,9 +22,14 @@ jobs:
         run: npm i -g @railway/cli
 
       - name: Deploy to Railway
-        run: railway up ./services/api --path-as-root --project a984c8a9-4a96-442d-b3a4-da1d13de2163 --environment ca7ea859-3dc6-4715-b875-49d0de54b6cc --service aether-backend --detach
         env:
-          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          SECRET_RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+        run: |
+          if RAILWAY_API_TOKEN="$SECRET_RAILWAY_TOKEN" railway whoami >/dev/null 2>&1; then
+            RAILWAY_API_TOKEN="$SECRET_RAILWAY_TOKEN" railway up ./services/api --path-as-root --project a984c8a9-4a96-442d-b3a4-da1d13de2163 --environment ca7ea859-3dc6-4715-b875-49d0de54b6cc --service aether-backend --detach
+          else
+            RAILWAY_TOKEN="$SECRET_RAILWAY_TOKEN" railway up ./services/api --path-as-root --service aether-backend --detach
+          fi
 
   deploy-frontend:
     name: Deploy Frontend
@@ -38,6 +43,11 @@ jobs:
         run: npm i -g @railway/cli
 
       - name: Deploy to Railway
-        run: railway up ./apps/web --path-as-root --project a984c8a9-4a96-442d-b3a4-da1d13de2163 --environment ca7ea859-3dc6-4715-b875-49d0de54b6cc --service aether-frontend --detach
         env:
-          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+          SECRET_RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+        run: |
+          if RAILWAY_API_TOKEN="$SECRET_RAILWAY_TOKEN" railway whoami >/dev/null 2>&1; then
+            RAILWAY_API_TOKEN="$SECRET_RAILWAY_TOKEN" railway up ./apps/web --path-as-root --project a984c8a9-4a96-442d-b3a4-da1d13de2163 --environment ca7ea859-3dc6-4715-b875-49d0de54b6cc --service aether-frontend --detach
+          else
+            RAILWAY_TOKEN="$SECRET_RAILWAY_TOKEN" railway up ./apps/web --path-as-root --service aether-frontend --detach
+          fi
