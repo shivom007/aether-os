@@ -318,7 +318,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let ui_res = aether_ui::run_desktop_app(channels, db_display);
-    drop(tray_handle);
+    tray_handle.shutdown();
     if !args.allow_multiple {
         let _ = std::fs::remove_file(&instance_info_path);
     }

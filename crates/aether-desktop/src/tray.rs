@@ -31,6 +31,9 @@ impl TrayHandle {
             Self {}
         }
     }
+
+    /// Explicitly drop the native tray handle (no-op on platforms without a tray icon).
+    pub fn shutdown(self) {}
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
