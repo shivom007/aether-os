@@ -21,16 +21,13 @@ pub fn is_safe_binary_dir(dir: &Path) -> bool {
             }
         }
     }
-    if norm.contains("\\aetheros\\vfs-staging") || norm.contains("\\downloads\\") {
-        return false;
-    }
+    let blocked_dir = norm.contains("\\aetheros\\vfs-staging") || norm.contains("\\downloads\\");
     #[cfg(not(windows))]
-    {
-        if norm.starts_with("/tmp") || norm.starts_with("/var/tmp") || norm.starts_with("/dev/shm") {
-            return false;
-        }
-    }
-    true
+    let blocked_unix =
+        norm.starts_with("/tmp") || norm.starts_with("/var/tmp") || norm.starts_with("/dev/shm");
+    #[cfg(windows)]
+    let blocked_unix = false;
+    !(blocked_dir || blocked_unix)
 }
 
 /// Resolve an external tool binary cleanly without searching `.` (CWD) or temp staging directories.

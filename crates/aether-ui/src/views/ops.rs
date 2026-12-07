@@ -831,7 +831,7 @@ pub fn settings_view<'a>(state: &'a AppState) -> Element<'a, Message> {
                 let status_label = if dev.revoked {
                     "Revoked".to_owned()
                 } else if let Some(ref seen) = dev.last_seen_at {
-                    format!("Synced, {}", &seen.chars().take(19).collect::<String>())
+                    format!("Synced, {}", seen.chars().take(19).collect::<String>())
                 } else {
                     "Paired".to_owned()
                 };
