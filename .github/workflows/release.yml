@@ -36,7 +36,7 @@ jobs:
           WINDOWS_SIGN_THUMBPRINT: ${{ secrets.WINDOWS_SIGN_THUMBPRINT }}
         run: |
           $ver = ($env:GITHUB_REF_NAME -replace '^v', '')
-          if (-not $ver) { $ver = '0.1.0' }
+          if ($ver -notmatch '^[0-9]') { $ver = '0.1.0' }
           ./packaging/windows/build-installer.ps1 -Version "$ver"
       - uses: actions/upload-artifact@v4
         if: steps.check_signing.outputs.has_signing == 'true'
@@ -58,7 +58,10 @@ jobs:
       - name: Build Linux release packages
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          VERSION="${VERSION:-0.1.0}"
+          if [[ ! "$VERSION" =~ ^[0-9] ]]; then
+            VERSION="$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')"
+            VERSION="${VERSION:-0.1.0}"
+          fi
           chmod +x packaging/linux/build-appimage.sh
           ./packaging/linux/build-appimage.sh "$VERSION"
       - uses: actions/upload-artifact@v4
@@ -76,7 +79,10 @@ jobs:
       - name: Build macOS DMG
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          VERSION="${VERSION:-0.1.0}"
+          if [[ ! "$VERSION" =~ ^[0-9] ]]; then
+            VERSION="$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')"
+            VERSION="${VERSION:-0.1.0}"
+          fi
           chmod +x packaging/macos/build-dmg.sh
           ./packaging/macos/build-dmg.sh "$VERSION"
       - uses: actions/upload-artifact@v4
