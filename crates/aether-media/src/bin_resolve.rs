@@ -9,22 +9,36 @@ pub fn is_safe_binary_dir(dir: &Path) -> bool {
     if !dir.is_absolute() {
         return false;
     }
-    let norm = dir.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+    let norm = dir
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .replace('/', "\\");
+    let norm = norm.trim_end_matches('\\');
     if norm.is_empty() || norm.contains("\\temp\\") || norm.ends_with("\\temp") {
+        return false;
+    }
+    let sys_temp = std::env::temp_dir()
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .replace('/', "\\");
+    let sys_temp = sys_temp.trim_end_matches('\\');
+    if !sys_temp.is_empty() && (norm == sys_temp || norm.starts_with(&format!("{sys_temp}\\"))) {
         return false;
     }
     for env_key in ["TEMP", "TMP", "TMPDIR"] {
         if let Ok(val) = std::env::var(env_key) {
             let trimmed = val.trim().to_ascii_lowercase().replace('/', "\\");
-            if !trimmed.is_empty() && norm.starts_with(&trimmed) {
+            let trimmed = trimmed.trim_end_matches('\\');
+            if !trimmed.is_empty() && (norm == trimmed || norm.starts_with(&format!("{trimmed}\\"))) {
                 return false;
             }
         }
     }
     let blocked_dir = norm.contains("\\aetheros\\vfs-staging") || norm.contains("\\downloads\\");
     #[cfg(not(windows))]
-    let blocked_unix =
-        norm.starts_with("/tmp") || norm.starts_with("/var/tmp") || norm.starts_with("/dev/shm");
+    let blocked_unix = ["\\tmp", "\\var\\tmp", "\\dev\\shm"]
+        .iter()
+        .any(|p| norm == *p || norm.starts_with(&format!("{p}\\")));
     #[cfg(windows)]
     let blocked_unix = false;
     !(blocked_dir || blocked_unix)
