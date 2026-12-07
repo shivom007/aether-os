@@ -178,9 +178,9 @@ fun SettingsScreen(
                             Icon(Icons.Default.Computer, contentDescription = null, tint = palette.accentText)
                         }
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Peer & Desktop sync (Tailscale)", style = MaterialTheme.typography.titleMedium, color = palette.text)
+                            Text("Peer & Desktop sync (P2P)", style = MaterialTheme.typography.titleMedium, color = palette.text)
                             Text(
-                                "Pair with another phone or Aether Desktop to sync cloud links, vaults, and local folders over Tailscale.",
+                                "Pair with another phone or Aether Desktop to sync cloud links, vaults, and local folders automatically over embedded P2P or Tailscale.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = palette.fog
                             )

@@ -16,11 +16,15 @@ aether-store.workspace = true
 aes-gcm.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "tokio"] }
 base64.workspace = true
+bytes.workspace = true
 chrono.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
+http.workspace = true
+http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+iroh.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 rustls.workspace = true

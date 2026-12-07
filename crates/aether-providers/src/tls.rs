@@ -142,7 +142,24 @@ pub fn build_pinned_tls_client_config(pin_sha256_b64: &str) -> Result<ClientConf
 
 /// Validate a peer or storage endpoint URL against unsafe schemes and SSRF/metadata hosts.
 pub fn validate_endpoint_url(raw_url: &str, require_https_always: bool) -> Result<(), ProviderError> {
-    let parsed = reqwest::Url::parse(raw_url.trim())
+    let trimmed = raw_url.trim();
+    if let Some(rest) = trimmed.strip_prefix("iroh://") {
+        if trimmed.contains('@') {
+            return Err(ProviderError::InvalidConfig(
+                "endpoint URL must not contain embedded credentials".into(),
+            ));
+        }
+        if crate::iroh_transport::parse_iroh_url(trimmed).is_some()
+            && rest.trim_end_matches('/').find('/').is_none()
+        {
+            return Ok(());
+        }
+        return Err(ProviderError::InvalidConfig(
+            "invalid iroh:// peer endpoint node_id".into(),
+        ));
+    }
+
+    let parsed = reqwest::Url::parse(trimmed)
         .map_err(|e| ProviderError::InvalidConfig(format!("invalid endpoint URL: {e}")))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(ProviderError::InvalidConfig(

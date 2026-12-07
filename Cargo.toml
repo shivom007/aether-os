@@ -19,7 +19,7 @@ exclude = ["packages/wasm-erasure"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.91"
 license = "MIT"
 repository = "https://github.com/aether-os/aether-os"
 
@@ -75,8 +75,11 @@ keyring = { version = "3", features = ["windows-native", "apple-native", "sync-s
 
 # Networking, server & storage providers
 axum = { version = "0.8", features = ["multipart"] }
-hyper = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
+iroh = { version = "1.6", default-features = false, features = ["tls-ring", "portmapper"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "rustls-tls-webpki-roots"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

@@ -11,16 +11,39 @@ jobs:
     name: Windows Desktop Release & SHA256
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Build Windows Desktop & CLI installer/binaries
+      - name: Check Windows signing configuration
+        id: check_signing
         shell: pwsh
-        run: ./packaging/windows/build-installer.ps1 -Version "${{ github.ref_name || '0.1.0' }}"
+        env:
+          WINDOWS_SIGN_THUMBPRINT: ${{ secrets.WINDOWS_SIGN_THUMBPRINT }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_THUMBPRINT)) {
+            Write-Host "::notice::WINDOWS_SIGN_THUMBPRINT secret not set; skipping unsigned Windows CI package so locally signed release binaries remain intact."
+            "has_signing=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            "has_signing=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+      - uses: actions/checkout@v4
+        if: steps.check_signing.outputs.has_signing == 'true'
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.check_signing.outputs.has_signing == 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.check_signing.outputs.has_signing == 'true'
+      - name: Build Windows Desktop & CLI installer/binaries
+        if: steps.check_signing.outputs.has_signing == 'true'
+        shell: pwsh
+        env:
+          WINDOWS_SIGN_THUMBPRINT: ${{ secrets.WINDOWS_SIGN_THUMBPRINT }}
+        run: |
+          $ver = ($env:GITHUB_REF_NAME -replace '^v', '')
+          if (-not $ver) { $ver = '0.1.0' }
+          ./packaging/windows/build-installer.ps1 -Version "$ver"
       - uses: actions/upload-artifact@v4
+        if: steps.check_signing.outputs.has_signing == 'true'
         with:
           name: aether-os-windows
           path: dist/windows/*
+          if-no-files-found: ignore
 
   linux-packages:
     name: Linux Release Binaries & Deb
@@ -34,12 +57,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build Linux release packages
         run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${VERSION:-0.1.0}"
           chmod +x packaging/linux/build-appimage.sh
-          ./packaging/linux/build-appimage.sh "${{ github.ref_name || '0.1.0' }}"
+          ./packaging/linux/build-appimage.sh "$VERSION"
       - uses: actions/upload-artifact@v4
         with:
           name: aether-os-linux
-          path: dist/linux/*.deb
+          path: dist/linux/*.deb*
 
   macos-dmg:
     name: macOS Universal DMG
@@ -50,8 +75,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build macOS DMG
         run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${VERSION:-0.1.0}"
           chmod +x packaging/macos/build-dmg.sh
-          ./packaging/macos/build-dmg.sh "${{ github.ref_name || '0.1.0' }}"
+          ./packaging/macos/build-dmg.sh "$VERSION"
       - uses: actions/upload-artifact@v4
         with:
           name: aether-os-macos
@@ -61,25 +88,86 @@ jobs:
     name: Android Release APK
     runs-on: ubuntu-latest
     steps:
+      - name: Check Android signing configuration
+        id: check_signing
+        env:
+          AETHER_KEYSTORE_PATH: ${{ secrets.AETHER_KEYSTORE_PATH }}
+          AETHER_KEYSTORE_PASS: ${{ secrets.AETHER_KEYSTORE_PASS }}
+        run: |
+          if [ -z "$AETHER_KEYSTORE_PATH" ] || [ -z "$AETHER_KEYSTORE_PASS" ]; then
+            echo "::notice::Android release keystore secrets not configured; skipping unsigned Android APK build so locally signed release APK remains intact."
+            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_keystore=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v4
+        if: steps.check_signing.outputs.has_keystore == 'true'
       - uses: actions/setup-java@v4
+        if: steps.check_signing.outputs.has_keystore == 'true'
         with:
           distribution: temurin
           java-version: 17
       - uses: android-actions/setup-android@v3
-      - run: sdkmanager "ndk;30.0.14904198"
+        if: steps.check_signing.outputs.has_keystore == 'true'
+      - if: steps.check_signing.outputs.has_keystore == 'true'
+        run: sdkmanager "ndk;30.0.14904198"
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.check_signing.outputs.has_keystore == 'true'
         with:
           targets: aarch64-linux-android,x86_64-linux-android
-      - run: cargo install cargo-ndk --locked
+      - if: steps.check_signing.outputs.has_keystore == 'true'
+        run: cargo install cargo-ndk --locked
       - uses: gradle/actions/setup-gradle@v4
+        if: steps.check_signing.outputs.has_keystore == 'true'
       - name: Build Android Release APK & SHA256
+        if: steps.check_signing.outputs.has_keystore == 'true'
         env:
           NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/30.0.14904198
+          AETHER_KEYSTORE_PATH: ${{ secrets.AETHER_KEYSTORE_PATH }}
+          AETHER_KEYSTORE_PASS: ${{ secrets.AETHER_KEYSTORE_PASS }}
+          AETHER_KEY_ALIAS: ${{ secrets.AETHER_KEY_ALIAS }}
+          AETHER_KEY_PASS: ${{ secrets.AETHER_KEY_PASS }}
         run: |
           chmod +x apps/android/gradlew apps/android/packaging/build-android-release.sh
           ./apps/android/packaging/build-android-release.sh
       - uses: actions/upload-artifact@v4
+        if: steps.check_signing.outputs.has_keystore == 'true'
         with:
           name: aether-os-android
           path: dist/android/*
+          if-no-files-found: ignore
+
+  publish-release:
+    name: Publish GitHub Release Assets
+    needs: [windows-installer, linux-packages, macos-dmg, android-apk]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Attach assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          shopt -s nullglob globstar
+          files=()
+          for f in release-assets/**/*; do
+            [ -f "$f" ] || continue
+            case "$f" in
+              *.wixpdb) continue ;;
+              *.msi|*.exe|*.apk|*.deb|*.dmg|*.AppImage|*.sha256) files+=("$f") ;;
+            esac
+          done
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::notice::No release assets produced by CI jobs for $TAG."
+            exit 0
+          fi
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --title "Aether OS $TAG" --generate-notes
+          gh release upload "$TAG" "${files[@]}" --clobber

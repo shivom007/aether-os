@@ -50,7 +50,7 @@ class PeerHostService : Service() {
 
         val notif = TransferNotifications.buildPeerHostNotification(
             this,
-            "Encrypted TLS Tailscale peer server active (:17444)"
+            "Encrypted P2P peer server active (iroh + TLS :17444)"
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(

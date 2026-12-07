@@ -1,61 +1,102 @@
 import Link from "next/link"
 import { MarketingShell } from "@/app/_components/marketing-page"
-import { ArrowRight, CheckCircle2, Cloud, DatabaseZap, KeyRound, LockKeyhole, Network, ShieldCheck } from "lucide-react"
+import { RELEASES_URL } from "@/lib/releases"
+import {
+  ArrowRight,
+  CheckCircle2,
+  Cloud,
+  DatabaseZap,
+  Download,
+  ExternalLink,
+  HardDrive,
+  KeyRound,
+  Laptop,
+  LockKeyhole,
+  Monitor,
+  Network,
+  QrCode,
+  RefreshCw,
+  ShieldCheck,
+  Smartphone,
+  Terminal,
+} from "lucide-react"
 
 export const metadata = {
-  title: "Aether-OS | Zero-Knowledge Cloud Aggregator",
-  description: "Client-side encryption, erasure coding, and multi-provider storage for files that stay yours.",
+  title: "Aether-OS | Zero-Knowledge Storage Mesh for Desktop & Android",
+  description:
+    "Encrypt locally in pure Rust, split with Reed-Solomon RS(10,4) erasure coding across clouds & device folders, and sync directly over embedded iroh P2P.",
 }
 
 const features = [
   {
     icon: LockKeyhole,
-    title: "Zero-knowledge by default",
-    body: "Files are encrypted before upload. The server stores ciphertext and metadata, never plaintext or volume passphrases.",
-  },
-  {
-    icon: DatabaseZap,
-    title: "RS(10,4) shard layout",
-    body: "Each encrypted chunk becomes 14 shards. Any 10 can reconstruct the original, giving fault tolerance without full-copy replication.",
-  },
-  {
-    icon: Cloud,
-    title: "Bring your own providers",
-    body: "Connect S3-compatible storage, Dropbox, and Google Drive, then distribute shards across accounts you control.",
+    title: "Zero-knowledge v3 encryption",
+    body: "Argon2id passphrase derivation + per-file XChaCha20-Poly1305/AES-256-GCM encryption runs locally in pure Rust. Passphrases and plaintext never touch clouds.",
   },
   {
     icon: Network,
-    title: "Resilient routing",
-    body: "Aether can keep upload and download paths flexible as providers become slow, full, unavailable, or retired.",
+    title: "Embedded iroh P2P + Tailscale mesh",
+    body: "Pair Desktop and Android phones via single-use QR codes. Stream and access another device's local folder anywhere over QUIC P2P — no port forwarding or VPN required.",
+  },
+  {
+    icon: DatabaseZap,
+    title: "Self-healing RS(10,4) sharding",
+    body: "Spread multi-cloud vaults across Google Drive, Dropbox, S3/R2/B2, and peer folders. Use Check pieces to verify BLAKE3 digests and automatically reconstruct missing shards.",
+  },
+  {
+    icon: Cloud,
+    title: "Migrate storage live",
+    body: "Move encrypted vaults cleanly between single-cloud, multi-cloud, and local device folders without re-encrypting keys or breaking folder trees.",
+  },
+  {
+    icon: QrCode,
+    title: "Recovery kits & biometric unlock",
+    body: "Print or export zero-knowledge AETH-XXXX recovery sheets wrapped to your VMK, alongside OS keychain and Android BiometricPrompt unlock.",
+  },
+  {
+    icon: HardDrive,
+    title: "Native drive mount & seekable 4K",
+    body: "Mount vaults directly as a drive on Windows Desktop or stream encrypted videos and audio with byte-range seeking across PC and Android.",
   },
 ]
 
 const pipeline = [
-  ["01", "Derive", "A volume passphrase derives local encryption material inside the browser."],
-  ["02", "Encrypt", "Each chunk is encrypted with AES-GCM before the backend receives anything."],
-  ["03", "Shard", "Reed-Solomon coding splits encrypted chunks into data and parity pieces."],
-  ["04", "Distribute", "Provider adapters place shards across independent storage backends."],
+  ["01", "Derive", "Argon2id derives a local Volume Master Key (VMK); per-file DEKs stay wrapped on your device."],
+  ["02", "Encrypt", "Chunks are authenticated & encrypted locally in Rust before any byte touches network or disk."],
+  ["03", "Shard", "Reed-Solomon Leopard SIMD splits chunks into data + parity shards across your linked providers."],
+  ["04", "Sync & Stream", "Catalog snapshots sync peer-to-peer over iroh QUIC & TLS while encrypted media streams on demand."],
+]
+
+const platforms = [
+  { icon: Monitor, name: "Windows", detail: "Windows 10/11 · .msi" },
+  { icon: Smartphone, name: "Android", detail: "Android 8.0+ · .apk" },
+  { icon: Terminal, name: "Linux", detail: "Ubuntu / Debian · .deb" },
+  { icon: Laptop, name: "macOS", detail: "Universal · .dmg" },
 ]
 
 const checks = [
-  "No plaintext file content on Aether servers",
-  "Client-side thumbnails encrypted with the volume key",
-  "Provider credentials encrypted at rest",
-  "Dedicated dashboard for volumes, providers, shards, and downloads",
+  "Same audited Rust crypto core compiled natively for Desktop & Android JNI",
+  "Pinned Ed25519 TLS + AES-256-GCM wire transport encryption between paired peers",
+  "Single-use HMAC-authenticated QR pairing sessions with instant device revocation",
+  "Conflict-preserving catalog convergence and zero-knowledge recovery kits",
 ]
 
 const faqs = [
   {
-    q: "Is this a replacement for Google Drive or Dropbox?",
-    a: "It is a control layer above them. Aether lets you use multiple providers as storage substrate while keeping encryption and reconstruction logic in your own app layer.",
+    q: "Do Desktop and Android need Tailscale to access each other's local folders?",
+    a: "No. Aether-OS embeds iroh QUIC P2P networking directly inside both apps. If Tailscale is active, it uses Tailscale first and falls back automatically to iroh hole-punching/relays whenever Tailscale is off.",
   },
   {
-    q: "What happens if one provider fails?",
-    a: "The erasure-coded layout is designed so a file can still be reconstructed from enough remaining shards. With RS(10,4), any 10 of 14 shards are enough.",
+    q: "What happens if Google Drive, Dropbox, or one phone goes offline?",
+    a: "For Multi-Cloud RS(10,4) vaults, any 10 of 14 shards reconstruct the file even if multiple providers are offline — and Check pieces heals missing shards automatically once back. Single-cloud (Enterprise 1+0) vaults keep everything intact on their chosen provider.",
   },
   {
-    q: "Can Aether recover my passphrase?",
-    a: "No. That is the point of the design. If the passphrase or recovery material is lost, encrypted data cannot be decrypted by the service.",
+    q: "Can I move an existing vault from my phone or PC folder into Google Drive / Multi-Cloud?",
+    a: "Yes. Open the vault menu and choose Migrate storage to move encrypted chunks between providers or upgrade from 1+0 single provider to K+M multi-cloud without re-uploading plaintext manually.",
+  },
+  {
+    q: "What if I forget my vault passphrase?",
+    a: "Aether-OS cannot reset or decrypt your passphrase. If you generated a zero-knowledge Recovery Kit (AETH-XXXX-...) from the vault menu beforehand, you can unlock and restore access with that printed or saved key.",
   },
 ]
 
@@ -65,34 +106,42 @@ export default function HomePage() {
       <section className="relative z-10 mx-auto grid min-h-[calc(100vh-4rem)] max-w-7xl items-center gap-10 px-5 py-16 sm:px-8 lg:grid-cols-[1.05fr_0.95fr] lg:py-20">
         <div>
           <p className="mb-5 inline-flex rounded border border-emerald-300/25 bg-emerald-300/10 px-3 py-1 text-xs uppercase tracking-[0.24em] text-emerald-200">
-            Client-side encrypted cloud mesh
+            Desktop &amp; Android · Embedded iroh P2P Mesh
           </p>
           <h1 className="max-w-4xl text-5xl font-semibold tracking-tight text-white sm:text-6xl lg:text-7xl">
-            Your files. Your keys. Every provider.
+            Your files. Your keys. Every device &amp; cloud.
           </h1>
           <p className="mt-6 max-w-2xl text-base leading-8 text-slate-400 sm:text-lg">
-            Aether-OS turns disconnected cloud accounts into a resilient encrypted storage layer. Files are encrypted in the browser, sharded for fault tolerance, and distributed across storage you control.
+            Aether-OS unifies Google Drive, Dropbox, S3/R2/B2, and your own PC &amp; Android folders into one encrypted, self-healing storage mesh — written in pure Rust.
           </p>
           <div className="mt-8 flex flex-wrap gap-3">
-            <Link href="/early-access" className="inline-flex items-center gap-2 rounded bg-emerald-300 px-5 py-3 text-sm font-semibold text-slate-950 hover:bg-emerald-200">
-              Request early access <ArrowRight className="size-4" />
+            <Link
+              href="/download"
+              className="inline-flex items-center gap-2 rounded bg-emerald-300 px-6 py-3 text-sm font-semibold text-slate-950 hover:bg-emerald-200"
+            >
+              <Download className="size-4" /> Download Apps
             </Link>
-            <Link href="/signup" className="inline-flex items-center gap-2 rounded border border-slate-700 px-5 py-3 text-sm font-semibold text-slate-200 hover:border-sky-300 hover:text-sky-200">
-              Create account
-            </Link>
+            <a
+              href={RELEASES_URL}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-2 rounded border border-slate-700 px-5 py-3 text-sm font-semibold text-slate-200 hover:border-sky-300 hover:text-sky-200"
+            >
+              GitHub Releases <ExternalLink className="size-4" />
+            </a>
           </div>
           <dl className="mt-10 grid max-w-2xl grid-cols-3 gap-3">
             <div className="border-l border-emerald-300/30 pl-4">
-              <dt className="text-2xl font-semibold text-emerald-200">AES</dt>
-              <dd className="text-xs uppercase tracking-[0.18em] text-slate-500">GCM encryption</dd>
+              <dt className="text-2xl font-semibold text-emerald-200">v3</dt>
+              <dd className="text-xs uppercase tracking-[0.18em] text-slate-500">Zero-knowledge core</dd>
             </div>
             <div className="border-l border-sky-300/30 pl-4">
-              <dt className="text-2xl font-semibold text-sky-200">14</dt>
-              <dd className="text-xs uppercase tracking-[0.18em] text-slate-500">Total shards</dd>
+              <dt className="text-2xl font-semibold text-sky-200">RS(10,4)</dt>
+              <dd className="text-xs uppercase tracking-[0.18em] text-slate-500">Self-healing shards</dd>
             </div>
             <div className="border-l border-violet-300/30 pl-4">
-              <dt className="text-2xl font-semibold text-violet-200">10</dt>
-              <dd className="text-xs uppercase tracking-[0.18em] text-slate-500">Needed to restore</dd>
+              <dt className="text-2xl font-semibold text-violet-200">iroh P2P</dt>
+              <dd className="text-xs uppercase tracking-[0.18em] text-slate-500">Direct QUIC sync</dd>
             </div>
           </dl>
         </div>
@@ -106,20 +155,39 @@ export default function HomePage() {
                 <span className="size-3 rounded-full bg-yellow-300" />
                 <span className="size-3 rounded-full bg-emerald-300" />
               </div>
-              <span className="text-xs uppercase tracking-[0.2em] text-slate-500">live topology</span>
+              <span className="text-xs uppercase tracking-[0.2em] text-slate-500">live mesh topology</span>
             </div>
             <div className="grid gap-5 p-5 sm:p-7">
-              <div className="rounded border border-emerald-300/20 bg-emerald-300/10 p-4">
-                <div className="flex items-center gap-3">
-                  <KeyRound className="size-5 text-emerald-200" />
-                  <div>
-                    <p className="text-sm font-medium text-white">Browser key vault</p>
-                    <p className="text-xs text-slate-400">Passphrase never leaves device</p>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="rounded border border-emerald-300/20 bg-emerald-300/10 p-3.5">
+                  <div className="flex items-center gap-2.5">
+                    <Monitor className="size-4 text-emerald-200" />
+                    <div>
+                      <p className="text-xs font-semibold text-white">Desktop Rust App</p>
+                      <p className="text-[11px] text-slate-400">Drive mount · Local disk</p>
+                    </div>
+                  </div>
+                </div>
+                <div className="rounded border border-sky-300/20 bg-sky-300/10 p-3.5">
+                  <div className="flex items-center gap-2.5">
+                    <Smartphone className="size-4 text-sky-200" />
+                    <div>
+                      <p className="text-xs font-semibold text-white">Android JNI App</p>
+                      <p className="text-[11px] text-slate-400">iroh Peer Host · Biometric</p>
+                    </div>
                   </div>
                 </div>
               </div>
+              <div className="flex items-center justify-between rounded border border-slate-800 bg-slate-900/80 px-4 py-2.5 text-xs">
+                <span className="inline-flex items-center gap-2 text-emerald-200">
+                  <KeyRound className="size-3.5" /> Local VMK + Wrapped DEKs
+                </span>
+                <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-sky-200">
+                  <RefreshCw className="size-3" /> iroh / TLS Sync
+                </span>
+              </div>
               <div className="grid grid-cols-2 gap-3">
-                {["chunk_0", "chunk_1", "chunk_2", "chunk_3"].map((chunk, index) => (
+                {["chunk_0", "chunk_1"].map((chunk, index) => (
                   <div key={chunk} className="rounded border border-slate-800 bg-slate-900/70 p-3">
                     <p className="text-xs uppercase tracking-[0.18em] text-slate-500">{chunk}</p>
                     <div className="mt-3 grid grid-cols-7 gap-1">
@@ -134,12 +202,37 @@ export default function HomePage() {
                   </div>
                 ))}
               </div>
-              <div className="grid grid-cols-3 gap-3 text-center text-xs text-slate-400">
-                <div className="rounded border border-slate-800 bg-slate-900/50 p-3">Drive</div>
-                <div className="rounded border border-slate-800 bg-slate-900/50 p-3">Dropbox</div>
-                <div className="rounded border border-slate-800 bg-slate-900/50 p-3">S3/R2</div>
+              <div className="grid grid-cols-4 gap-2 text-center text-[11px] text-slate-400">
+                <div className="rounded border border-slate-800 bg-slate-900/50 p-2.5">Drive</div>
+                <div className="rounded border border-slate-800 bg-slate-900/50 p-2.5">Dropbox</div>
+                <div className="rounded border border-slate-800 bg-slate-900/50 p-2.5">S3 / R2 / B2</div>
+                <div className="rounded border border-slate-800 bg-slate-900/50 p-2.5">Peer Disks</div>
               </div>
             </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Platform Strip */}
+      <section className="relative z-10 border-t border-slate-800/80 bg-[#070a0e]">
+        <div className="mx-auto flex max-w-7xl flex-col gap-4 px-5 py-6 sm:px-8 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex items-center gap-2 text-xs uppercase tracking-[0.22em] text-emerald-300">
+            <Download className="size-4" /> Native Clients Available
+          </div>
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            {platforms.map((p) => (
+              <Link
+                key={p.name}
+                href="/download"
+                className="flex items-center gap-2.5 rounded border border-slate-800 bg-slate-950/70 px-3.5 py-2 text-xs transition hover:border-emerald-300/40"
+              >
+                <p.icon className="size-4 text-emerald-300" />
+                <div>
+                  <p className="font-semibold text-white">{p.name}</p>
+                  <p className="text-[11px] text-slate-400">{p.detail}</p>
+                </div>
+              </Link>
+            ))}
           </div>
         </div>
       </section>
@@ -148,7 +241,9 @@ export default function HomePage() {
         <div className="mx-auto max-w-7xl px-5 sm:px-8">
           <div className="max-w-2xl">
             <p className="text-xs uppercase tracking-[0.24em] text-emerald-300">Pipeline</p>
-            <h2 className="mt-3 text-3xl font-semibold text-white sm:text-4xl">A clear path from local file to distributed ciphertext.</h2>
+            <h2 className="mt-3 text-3xl font-semibold text-white sm:text-4xl">
+              One Rust encryption &amp; sharding pipeline across every platform.
+            </h2>
           </div>
           <div className="mt-10 grid gap-px overflow-hidden rounded-lg border border-slate-800 bg-slate-800 md:grid-cols-4">
             {pipeline.map(([num, title, body]) => (
@@ -165,14 +260,16 @@ export default function HomePage() {
       <section id="features" className="relative z-10 mx-auto max-w-7xl px-5 py-20 sm:px-8">
         <div className="flex flex-col justify-between gap-5 md:flex-row md:items-end">
           <div>
-            <p className="text-xs uppercase tracking-[0.24em] text-emerald-300">Features</p>
-            <h2 className="mt-3 max-w-2xl text-3xl font-semibold text-white sm:text-4xl">Built for storage control, not another closed silo.</h2>
+            <p className="text-xs uppercase tracking-[0.24em] text-emerald-300">Capabilities</p>
+            <h2 className="mt-3 max-w-2xl text-3xl font-semibold text-white sm:text-4xl">
+              Built for storage sovereignty, not another closed silo.
+            </h2>
           </div>
-          <Link href="/dashboard/volumes" className="inline-flex items-center gap-2 text-sm font-medium text-sky-200 hover:text-sky-100">
-            View dashboard route <ArrowRight className="size-4" />
+          <Link href="/download" className="inline-flex items-center gap-2 text-sm font-medium text-emerald-300 hover:text-emerald-200">
+            Get Desktop &amp; Android <ArrowRight className="size-4" />
           </Link>
         </div>
-        <div className="mt-10 grid gap-4 md:grid-cols-2">
+        <div className="mt-10 grid gap-4 md:grid-cols-2 lg:grid-cols-3">
           {features.map((feature) => (
             <article key={feature.title} className="rounded-lg border border-slate-800 bg-slate-950/70 p-6">
               <feature.icon className="size-6 text-emerald-300" />
@@ -189,13 +286,13 @@ export default function HomePage() {
             <p className="text-xs uppercase tracking-[0.24em] text-emerald-300">Security posture</p>
             <h2 className="mt-3 text-3xl font-semibold text-white sm:text-4xl">The defaults should be boringly strict.</h2>
             <p className="mt-5 text-sm leading-7 text-slate-400">
-              Aether is designed around one rule: sensitive material must have an explicit reason to exist on the server. The homepage buttons now route to real pages, and the app console remains behind auth.
+              Both Aether Desktop and Aether Android execute the same audited Rust core. Secrets remain encrypted at rest with OS keychains, and peer transfers authenticate every shard and catalog message.
             </p>
           </div>
           <div className="grid gap-3">
             {checks.map((check) => (
               <div key={check} className="flex items-start gap-3 rounded border border-slate-800 bg-slate-950/70 p-4">
-                <CheckCircle2 className="mt-0.5 size-5 text-emerald-300" />
+                <CheckCircle2 className="mt-0.5 size-5 shrink-0 text-emerald-300" />
                 <span className="text-sm text-slate-300">{check}</span>
               </div>
             ))}
@@ -224,18 +321,17 @@ export default function HomePage() {
           <div className="grid gap-8 md:grid-cols-[1fr_auto] md:items-center">
             <div>
               <ShieldCheck className="mb-5 size-8 text-emerald-300" />
-              <h2 className="text-3xl font-semibold text-white">Ready to try the private cloud mesh?</h2>
+              <h2 className="text-3xl font-semibold text-white">Install Aether-OS on your devices</h2>
               <p className="mt-3 max-w-2xl text-sm leading-7 text-slate-300">
-                Join early access for product updates, testing invites, and direct feedback loops while the platform hardens.
+                Download the signed Windows Desktop installer, Android APK, Linux package, or macOS Universal image and link your clouds and folders in minutes.
               </p>
             </div>
-            <Link href="/early-access" className="inline-flex items-center justify-center gap-2 rounded bg-emerald-300 px-6 py-3 text-sm font-semibold text-slate-950 hover:bg-emerald-200">
-              Request access <ArrowRight className="size-4" />
+            <Link href="/download" className="inline-flex items-center justify-center gap-2 rounded bg-emerald-300 px-6 py-3 text-sm font-semibold text-slate-950 hover:bg-emerald-200">
+              <Download className="size-4" /> Download Apps
             </Link>
           </div>
         </div>
       </section>
-
     </MarketingShell>
   )
 }

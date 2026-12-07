@@ -1,7 +1,8 @@
-//! Remote peer storage provider bridging shards over Tailscale / LAN HTTP to
-//! a paired `aether-desktop` instance.
+//! Remote peer storage provider bridging shards over Tailscale / LAN HTTP or
+//! embedded `iroh` QUIC P2P to a paired `aether-desktop` or Android peer.
 
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aes_gcm::{
@@ -11,15 +12,20 @@ use aes_gcm::{
 use aether_domain::ProviderKind;
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::{StreamExt, TryStreamExt};
+use futures::StreamExt;
 use hkdf::Hkdf;
+use http::header::{AUTHORIZATION, CONTENT_LENGTH, RANGE};
+use http::{HeaderValue, Method, StatusCode};
 use rand::{rngs::OsRng, RngCore};
-use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, RANGE};
-use reqwest::StatusCode;
 use sha2::Sha256;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+use crate::iroh_transport::{
+    clear_https_unreachable, global_iroh_endpoint, iroh_http_request,
+    mark_https_unreachable_prefer_iroh, parse_iroh_url, should_prefer_iroh_over_https,
+    IrohPeerEndpoint,
+};
 use crate::{ByteStream, HealthReport, ProviderError, StorageProvider, UploadReceipt};
 
 /// Header indicating the HTTP blob payload is AES-256-GCM transport-encrypted under `auth_token`.
@@ -36,7 +42,7 @@ fn derive_peer_blob_wire_key(auth_token: &str) -> Result<Zeroizing<[u8; 32]>, Pr
     Ok(key)
 }
 
-/// Encrypt a shard payload for HTTP LAN/Tailscale transport (`[12B nonce || CT || 16B tag]`).
+/// Encrypt a shard payload for peer transport (`[12B nonce || CT || 16B tag]`).
 pub fn seal_peer_transport_blob(
     auth_token: &str,
     shard_name: &str,
@@ -61,7 +67,7 @@ pub fn seal_peer_transport_blob(
     Ok(out)
 }
 
-/// Decrypt an HTTP peer transport blob sealed by [`seal_peer_transport_blob`].
+/// Decrypt a peer transport blob sealed by [`seal_peer_transport_blob`].
 pub fn open_peer_transport_blob(
     auth_token: &str,
     shard_name: &str,
@@ -86,7 +92,7 @@ pub fn open_peer_transport_blob(
         .map_err(|_| ProviderError::Auth("peer transport blob authentication failed".into()))
 }
 
-/// Authenticated HTTPS/Range storage provider backed by a paired Desktop or Android peer.
+/// Authenticated HTTPS/`iroh` storage provider backed by a paired Desktop or Android peer.
 #[derive(Debug, Clone)]
 pub struct RemotePeerProvider {
     client: reqwest::Client,
@@ -94,6 +100,9 @@ pub struct RemotePeerProvider {
     remote_provider_id: i64,
     auth_token: String,
     wire_key: Option<String>,
+    iroh_node_id: Option<String>,
+    iroh_relay_url: Option<String>,
+    iroh_endpoint: Option<Arc<IrohPeerEndpoint>>,
 }
 
 impl RemotePeerProvider {
@@ -103,7 +112,7 @@ impl RemotePeerProvider {
         remote_provider_id: i64,
         auth_token: String,
     ) -> Result<Self, ProviderError> {
-        Self::new_with_security(base_url, remote_provider_id, auth_token, None, None)
+        Self::new_with_iroh(base_url, remote_provider_id, auth_token, None, None, None, None)
     }
 
     /// Construct a remote peer storage provider with pinned TLS cert SHA-256 and a
@@ -115,6 +124,27 @@ impl RemotePeerProvider {
         cert_sha256: Option<String>,
         wire_key_b64: Option<String>,
     ) -> Result<Self, ProviderError> {
+        Self::new_with_iroh(
+            base_url,
+            remote_provider_id,
+            auth_token,
+            cert_sha256,
+            wire_key_b64,
+            None,
+            None,
+        )
+    }
+
+    /// Construct a remote peer storage provider supporting both pinned HTTPS and `iroh` QUIC P2P.
+    pub fn new_with_iroh(
+        base_url: String,
+        remote_provider_id: i64,
+        auth_token: String,
+        cert_sha256: Option<String>,
+        wire_key_b64: Option<String>,
+        iroh_node_id: Option<String>,
+        iroh_relay_url: Option<String>,
+    ) -> Result<Self, ProviderError> {
         let trimmed = base_url.trim_end_matches('/').to_owned();
         if trimmed.is_empty() || auth_token.is_empty() || remote_provider_id <= 0 {
             return Err(ProviderError::InvalidConfig(
@@ -125,6 +155,11 @@ impl RemotePeerProvider {
         crate::tls::validate_endpoint_url(&trimmed, false)?;
         let pin = cert_sha256.filter(|s| !s.trim().is_empty());
         let wire_key = wire_key_b64.filter(|s| !s.trim().is_empty());
+        let parsed_iroh = parse_iroh_url(&trimmed);
+        let node_id = iroh_node_id
+            .filter(|s| !s.trim().is_empty())
+            .or(parsed_iroh);
+        let relay = iroh_relay_url.filter(|s| !s.trim().is_empty());
         let client = crate::tls::build_peer_http_client(
             pin.as_deref(),
             Duration::from_secs(120),
@@ -135,27 +170,182 @@ impl RemotePeerProvider {
             remote_provider_id,
             auth_token,
             wire_key,
+            iroh_node_id: node_id,
+            iroh_relay_url: relay,
+            iroh_endpoint: None,
         })
+    }
+
+    /// Override the `iroh` endpoint used for outbound P2P calls (useful in tests).
+    pub fn with_iroh_endpoint(mut self, endpoint: Arc<IrohPeerEndpoint>) -> Self {
+        self.iroh_endpoint = Some(endpoint);
+        self
     }
 
     fn effective_wire_key(&self) -> &str {
         self.wire_key.as_deref().unwrap_or(&self.auth_token)
     }
 
-    fn blob_url(&self, shard_name: &str) -> String {
+    fn blob_path(&self, shard_name: &str) -> String {
         let encoded = urlencoding::encode(shard_name);
-        format!(
-            "{}/peer/blobs/{}/{}",
-            self.base_url, self.remote_provider_id, encoded
-        )
+        format!("/peer/blobs/{}/{}", self.remote_provider_id, encoded)
     }
 
-    fn health_url(&self) -> String {
-        format!("{}/peer/health", self.base_url)
+    fn full_url(&self, path: &str) -> String {
+        format!("{}{}", self.base_url, path)
     }
 
     fn bearer(&self) -> String {
         format!("Bearer {}", self.auth_token)
+    }
+
+    fn effective_iroh_endpoint(&self) -> Option<Arc<IrohPeerEndpoint>> {
+        self.iroh_endpoint.clone().or_else(global_iroh_endpoint)
+    }
+
+    async fn send_via_iroh(
+        &self,
+        method: Method,
+        path: &str,
+        range_header: Option<&str>,
+        accept_enc: bool,
+        put_enc_body: Option<Bytes>,
+    ) -> Result<http::Response<Bytes>, ProviderError> {
+        let target = self.iroh_node_id.as_deref().ok_or_else(|| {
+            ProviderError::Network(format!("peer {} has no iroh node_id", self.base_url))
+        })?;
+        let ep = self.effective_iroh_endpoint().ok_or_else(|| {
+            ProviderError::Network("embedded iroh endpoint is not initialized".into())
+        })?;
+        let mut builder = http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(AUTHORIZATION, self.bearer());
+        if let Some(r) = range_header {
+            builder = builder.header(RANGE, r);
+        }
+        if accept_enc {
+            builder = builder.header(PEER_BLOB_ACCEPT_ENC_HEADER, "1");
+        }
+        let body = if let Some(bytes) = put_enc_body {
+            builder = builder
+                .header(PEER_BLOB_ENC_HEADER, "1")
+                .header(CONTENT_LENGTH, bytes.len());
+            bytes
+        } else {
+            Bytes::new()
+        };
+        let req = builder
+            .body(body)
+            .map_err(|e| ProviderError::InvalidConfig(format!("invalid peer request: {e}")))?;
+        iroh_http_request(ep.endpoint(), target, self.iroh_relay_url.as_deref(), req).await
+    }
+
+    async fn send_peer_http(
+        &self,
+        method: Method,
+        path: &str,
+        range_header: Option<&str>,
+        accept_enc: bool,
+        put_enc_body: Option<Bytes>,
+        http_timeout: Option<Duration>,
+    ) -> Result<http::Response<Bytes>, ProviderError> {
+        if self.base_url.starts_with("iroh://") {
+            return self
+                .send_via_iroh(method, path, range_header, accept_enc, put_enc_body)
+                .await;
+        }
+
+        if self.iroh_node_id.is_some()
+            && self.effective_iroh_endpoint().is_some()
+            && should_prefer_iroh_over_https(&self.base_url)
+        {
+            if let Ok(iroh_resp) = self
+                .send_via_iroh(
+                    method.clone(),
+                    path,
+                    range_header,
+                    accept_enc,
+                    put_enc_body.clone(),
+                )
+                .await
+            {
+                return Ok(iroh_resp);
+            }
+        }
+
+        let url = self.full_url(path);
+        let reqwest_method = match method {
+            Method::GET => reqwest::Method::GET,
+            Method::PUT => reqwest::Method::PUT,
+            Method::DELETE => reqwest::Method::DELETE,
+            Method::POST => reqwest::Method::POST,
+            _ => reqwest::Method::GET,
+        };
+        let mut rb = self
+            .client
+            .request(reqwest_method, &url)
+            .header(AUTHORIZATION, self.bearer());
+        if let Some(t) = http_timeout {
+            rb = rb.timeout(t);
+        }
+        if let Some(r) = range_header {
+            rb = rb.header(RANGE, r);
+        }
+        if accept_enc {
+            rb = rb.header(PEER_BLOB_ACCEPT_ENC_HEADER, "1");
+        }
+        if let Some(ref bytes) = put_enc_body {
+            rb = rb
+                .header(PEER_BLOB_ENC_HEADER, "1")
+                .header(CONTENT_LENGTH, bytes.len() as u64)
+                .body(bytes.clone());
+        }
+
+        match rb.send().await {
+            Ok(resp) => {
+                clear_https_unreachable(&self.base_url);
+                let status = resp.status();
+                let mut out_builder = http::Response::builder().status(status);
+                if let Some(val) = resp.headers().get(PEER_BLOB_ENC_HEADER) {
+                    if let Ok(s) = val.to_str() {
+                        if let Ok(hv) = HeaderValue::from_str(s) {
+                            out_builder = out_builder.header(PEER_BLOB_ENC_HEADER, hv);
+                        }
+                    }
+                }
+                let bytes = resp
+                    .bytes()
+                    .await
+                    .map_err(|e| ProviderError::Network(e.to_string()))?;
+                out_builder
+                    .body(bytes)
+                    .map_err(|e| ProviderError::Network(e.to_string()))
+            }
+            Err(http_err) => {
+                if self.iroh_node_id.is_some() && self.effective_iroh_endpoint().is_some() {
+                    match self
+                        .send_via_iroh(method, path, range_header, accept_enc, put_enc_body)
+                        .await
+                    {
+                        Ok(iroh_resp) => {
+                            mark_https_unreachable_prefer_iroh(&self.base_url);
+                            return Ok(iroh_resp);
+                        }
+                        Err(iroh_err) => {
+                            return Err(ProviderError::Network(format!(
+                                "remote peer ({}) unreachable: {http_err}; iroh P2P fallback failed: {iroh_err}",
+                                self.base_url
+                            )));
+                        }
+                    }
+                }
+                Err(ProviderError::Network(format!(
+                    "remote peer ({}) unreachable: {http_err}",
+                    self.base_url
+                )))
+            }
+        }
     }
 }
 
@@ -205,20 +395,12 @@ impl StorageProvider for RemotePeerProvider {
 
         let written = buf.len() as u64;
         let wire_body = seal_peer_transport_blob(self.effective_wire_key(), shard_name, &buf)?;
-        let url = self.blob_url(shard_name);
-        let req = self
-            .client
-            .put(&url)
-            .header(AUTHORIZATION, self.bearer())
-            .header(PEER_BLOB_ENC_HEADER, "1")
-            .header(CONTENT_LENGTH, wire_body.len() as u64)
-            .body(Bytes::from(wire_body))
-            .send();
+        let path = self.blob_path(shard_name);
 
         let resp = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-            res = req => res.map_err(|e| ProviderError::Network(format!("remote peer ({}) unreachable: {e}", self.base_url)))?,
+            res = self.send_peer_http(Method::PUT, &path, None, false, Some(Bytes::from(wire_body)), None) => res?,
         };
 
         if !resp.status().is_success() {
@@ -237,29 +419,26 @@ impl StorageProvider for RemotePeerProvider {
         range: Option<Range<u64>>,
         cancel: CancellationToken,
     ) -> Result<ByteStream, ProviderError> {
-        let url = self.blob_url(provider_file_id);
-        let mut builder = self.client.get(&url).header(AUTHORIZATION, self.bearer());
-        let allow_enc = range.is_none();
+        let is_iroh = self.base_url.starts_with("iroh://") || self.iroh_node_id.is_some();
         if range.is_some()
             && !self.base_url.starts_with("https://")
+            && !is_iroh
             && !crate::tls::is_loopback_endpoint_url(&self.base_url)
         {
             return Err(ProviderError::InvalidConfig(
-                "remote peer Range reads require https:// transport encryption".into(),
+                "remote peer Range reads require https:// or iroh:// transport encryption".into(),
             ));
         }
-        if let Some(r) = range {
-            if r.end > r.start {
-                builder = builder.header(RANGE, format!("bytes={}-{}", r.start, r.end - 1));
-            }
-        } else {
-            builder = builder.header(PEER_BLOB_ACCEPT_ENC_HEADER, "1");
-        }
+        let allow_enc = range.is_none();
+        let range_hdr = range
+            .filter(|r| r.end > r.start)
+            .map(|r| format!("bytes={}-{}", r.start, r.end - 1));
+        let path = self.blob_path(provider_file_id);
 
         let resp = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-            res = builder.send() => res.map_err(|e| ProviderError::Network(format!("remote peer ({}) unreachable: {e}", self.base_url)))?,
+            res = self.send_peer_http(Method::GET, &path, range_hdr.as_deref(), allow_enc, None, None) => res?,
         };
 
         if !resp.status().is_success() {
@@ -273,33 +452,23 @@ impl StorageProvider for RemotePeerProvider {
                 .and_then(|v| v.to_str().ok())
                 == Some("1");
 
+        let body = resp.into_body();
         if is_encrypted {
-            let sealed = resp
-                .bytes()
-                .await
-                .map_err(|e| ProviderError::Network(e.to_string()))?;
-            let plain = open_peer_transport_blob(self.effective_wire_key(), provider_file_id, &sealed)?;
+            let plain = open_peer_transport_blob(self.effective_wire_key(), provider_file_id, &body)?;
             return Ok(crate::bytes_to_stream(
                 Bytes::from(plain),
                 crate::DEFAULT_STREAM_FRAME_BYTES,
             ));
         }
 
-        let byte_stream = resp
-            .bytes_stream()
-            .map_err(|e| ProviderError::Network(e.to_string()));
-        Ok(Box::pin(byte_stream))
+        Ok(crate::bytes_to_stream(body, crate::DEFAULT_STREAM_FRAME_BYTES))
     }
 
     async fn delete_shard(&self, provider_file_id: &str) -> Result<(), ProviderError> {
-        let url = self.blob_url(provider_file_id);
+        let path = self.blob_path(provider_file_id);
         let resp = self
-            .client
-            .delete(&url)
-            .header(AUTHORIZATION, self.bearer())
-            .send()
-            .await
-            .map_err(|e| ProviderError::Network(format!("remote peer ({}) unreachable: {e}", self.base_url)))?;
+            .send_peer_http(Method::DELETE, &path, None, false, None, None)
+            .await?;
         if resp.status().is_success() || resp.status() == StatusCode::NOT_FOUND {
             Ok(())
         } else {
@@ -310,13 +479,15 @@ impl StorageProvider for RemotePeerProvider {
     async fn check_health(&self) -> Result<HealthReport, ProviderError> {
         let start = Instant::now();
         let resp = self
-            .client
-            .get(self.health_url())
-            .header(AUTHORIZATION, self.bearer())
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await
-            .map_err(|e| ProviderError::Network(format!("remote peer ({}) offline: {e}", self.base_url)))?;
+            .send_peer_http(
+                Method::GET,
+                "/peer/health",
+                None,
+                false,
+                None,
+                Some(Duration::from_secs(3)),
+            )
+            .await?;
         let latency_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
         if resp.status().is_success() {
             Ok(HealthReport {

@@ -248,8 +248,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )) {
         Ok(ps) => Some(ps),
         Err(e) => {
-            tracing::warn!(%peer_bind, error = %e, "Primary peer sync port busy; binding fallback port");
-            let fallback_bind = SocketAddr::new(peer_bind.ip(), 0);
+            tracing::warn!(%peer_bind, error = %e, "Primary peer sync port busy; binding loopback fallback port");
+            let fallback_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
             rt.block_on(peer_server::PeerServerHandle::start(
                 engine.clone(),
                 fallback_bind,
@@ -264,7 +264,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     if let Some(ref ps) = peer_server {
-        tracing::info!(url = %ps.advertised_url(), "Embedded Tailscale peer sync server active");
+        tracing::info!(url = %ps.advertised_url(), "Embedded P2P peer sync server active");
     }
 
     let (cmd_tx, cmd_rx) = mpsc::channel(128);

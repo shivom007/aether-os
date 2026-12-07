@@ -4,11 +4,13 @@ import {
   ArrowRight,
   CheckCircle2,
   ChevronRight,
+  Download,
   Home,
   LucideIcon,
   Mail,
   ShieldCheck,
 } from "lucide-react"
+import { RELEASES_URL } from "@/lib/releases"
 
 type Cta = {
   href: string
@@ -61,12 +63,12 @@ type LegalPageProps = {
 }
 
 const navLinks = [
+  ["Download", "/download"],
   ["Pipeline", "/pipeline"],
   ["Security", "/security"],
   ["Features", "/features"],
   ["About", "/about"],
   ["Teams", "/teams"],
-  ["Careers", "/careers"],
 ]
 
 const statTone = {
@@ -97,8 +99,8 @@ export function MarketingShell({ children }: { children: ReactNode }) {
             <Link href="/login" className="hidden rounded border border-slate-700 px-4 py-2 text-xs uppercase tracking-[0.18em] text-slate-300 hover:border-emerald-300 hover:text-emerald-300 sm:inline-flex">
               Open Console
             </Link>
-            <Link href="/early-access" className="inline-flex items-center gap-2 rounded bg-emerald-300 px-4 py-2 text-xs font-semibold uppercase tracking-[0.16em] text-slate-950 hover:bg-emerald-200">
-              Early Access <ArrowRight className="size-3.5" />
+            <Link href="/download" className="inline-flex items-center gap-2 rounded bg-emerald-300 px-4 py-2 text-xs font-semibold uppercase tracking-[0.16em] text-slate-950 hover:bg-emerald-200">
+              <Download className="size-3.5" /> Download Apps
             </Link>
           </div>
         </nav>
@@ -110,6 +112,10 @@ export function MarketingShell({ children }: { children: ReactNode }) {
         <div className="mx-auto flex max-w-7xl flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
           <p>Aether-OS. Your keys. Your data.</p>
           <div className="flex flex-wrap gap-5">
+            <Link href="/download" className="hover:text-emerald-300">Download</Link>
+            <a href={RELEASES_URL} target="_blank" rel="noreferrer" className="hover:text-emerald-300">
+              GitHub Releases
+            </a>
             <Link href="/privacy" className="hover:text-emerald-300">Privacy</Link>
             <Link href="/terms" className="hover:text-emerald-300">Terms</Link>
             <a href="mailto:hello@aether-os.dev" className="hover:text-emerald-300">Contact</a>

@@ -9,6 +9,7 @@
 
 pub mod dropbox;
 pub mod gdrive;
+pub mod iroh_transport;
 pub mod local;
 pub mod oauth;
 pub mod remote_peer;
@@ -30,6 +31,11 @@ use tokio_util::sync::CancellationToken;
 
 pub use dropbox::DropboxProvider;
 pub use gdrive::GoogleDriveProvider;
+pub use iroh_transport::{
+    clear_global_iroh_endpoint, clear_https_unreachable, global_iroh_endpoint, iroh_http_request,
+    mark_https_unreachable_prefer_iroh, parse_iroh_url, set_global_iroh_endpoint,
+    should_prefer_iroh_over_https, IrohBiStream, IrohPeerEndpoint, AETHER_IROH_ALPN,
+};
 pub use local::{validate_shard_name, LocalFsProvider};
 pub use oauth::{
     exchange_oauth_code, start_pkce_loopback, OAuthFlowHandle, OAuthProviderKind, PkceChallenge,
@@ -260,9 +266,9 @@ pub enum ProviderConfig {
         /// RFC 3339 token expiry timestamp.
         expiry: Option<String>,
     },
-    /// Paired desktop/Tailscale peer storage adapter.
+    /// Paired desktop/Tailscale/iroh peer storage adapter.
     RemotePeer {
-        /// Base URL of the paired peer (e.g. `https://100.x.y.z:17443`).
+        /// Base URL of the paired peer (e.g. `https://100.x.y.z:17443` or `iroh://<node_id>`).
         base_url: String,
         /// Local provider row id on the paired peer.
         remote_provider_id: i64,
@@ -274,6 +280,12 @@ pub enum ProviderConfig {
         /// Dedicated transport encryption key separate from `auth_token`.
         #[serde(default)]
         wire_key_b64: Option<String>,
+        /// Persistent `iroh` node id (`EndpointId`) for QUIC P2P traversal without Tailscale.
+        #[serde(default)]
+        iroh_node_id: Option<String>,
+        /// Optional home relay URL hint for faster `iroh` NAT traversal.
+        #[serde(default)]
+        iroh_relay_url: Option<String>,
     },
 }
 
@@ -339,12 +351,16 @@ pub fn build_provider(
             auth_token,
             cert_sha256,
             wire_key_b64,
-        } => Ok(Arc::new(RemotePeerProvider::new_with_security(
+            iroh_node_id,
+            iroh_relay_url,
+        } => Ok(Arc::new(RemotePeerProvider::new_with_iroh(
             base_url,
             remote_provider_id,
             auth_token,
             cert_sha256,
             wire_key_b64,
+            iroh_node_id,
+            iroh_relay_url,
         )?)),
     }
 }

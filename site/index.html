@@ -1,0 +1,1068 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Aether-OS | Zero-Knowledge Storage Mesh for Desktop &amp; Android</title>
+  <meta name="description" content="Download Aether-OS for Windows, Android, Linux, and macOS. Client-side zero-knowledge encryption, Reed-Solomon RS(10,4) sharding, and embedded iroh P2P sync." />
+  <style>
+    :root {
+      --bg: #050708;
+      --bg-elevated: #090d11;
+      --bg-card: rgba(9, 13, 18, 0.88);
+      --border: rgba(148, 163, 184, 0.16);
+      --border-emerald: rgba(52, 211, 153, 0.35);
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --dim: #64748b;
+      --emerald: #34d399;
+      --emerald-soft: rgba(52, 211, 153, 0.12);
+      --emerald-bright: #6ee7b7;
+      --sky: #38bdf8;
+      --sky-soft: rgba(56, 189, 248, 0.12);
+      --violet: #a78bfa;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background-color: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      overflow-x: hidden;
+    }
+    a { color: inherit; text-decoration: none; }
+
+    .backdrop {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 0;
+      background-image:
+        radial-gradient(circle at 18% 8%, rgba(52, 211, 153, 0.13), transparent 32%),
+        radial-gradient(circle at 82% 2%, rgba(56, 189, 248, 0.11), transparent 30%),
+        linear-gradient(rgba(255, 255, 255, 0.025) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(255, 255, 255, 0.025) 1px, transparent 1px);
+      background-size: auto, auto, 40px 40px, 40px 40px;
+    }
+
+    .container {
+      position: relative;
+      z-index: 1;
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Header */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      border-bottom: 1px solid rgba(52, 211, 153, 0.12);
+      background: rgba(5, 7, 8, 0.88);
+      backdrop-filter: blur(12px);
+    }
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 66px;
+      gap: 16px;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+      font-weight: 700;
+      font-size: 0.9rem;
+      letter-spacing: 0.24em;
+      color: #f8fafc;
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 24px;
+      font-size: 0.78rem;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .nav-links a:hover { color: var(--emerald); }
+    .nav-cta {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 16px;
+      border-radius: 6px;
+      background: var(--emerald-bright);
+      color: #020617;
+      font-size: 0.78rem;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      transition: background 0.15s ease;
+    }
+    .nav-cta:hover { background: #a7f3d0; }
+
+    /* Hero */
+    .hero {
+      display: grid;
+      grid-template-columns: 1.08fr 0.92fr;
+      gap: 44px;
+      align-items: center;
+      padding: 68px 0 56px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 12px;
+      border-radius: 4px;
+      border: 1px solid var(--border-emerald);
+      background: var(--emerald-soft);
+      color: var(--emerald-bright);
+      font-size: 0.72rem;
+      letter-spacing: 0.2em;
+      text-transform: uppercase;
+      margin-bottom: 20px;
+    }
+    h1 {
+      margin: 0;
+      font-size: clamp(2.35rem, 5vw, 4.1rem);
+      line-height: 1.08;
+      letter-spacing: -0.025em;
+      color: #ffffff;
+    }
+    .hero-sub {
+      margin: 22px 0 0;
+      max-width: 58ch;
+      font-size: 1.05rem;
+      color: var(--muted);
+      line-height: 1.7;
+    }
+    .hero-actions {
+      margin-top: 28px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 13px 22px;
+      border-radius: 6px;
+      background: var(--emerald-bright);
+      color: #020617;
+      font-weight: 700;
+      font-size: 0.92rem;
+      transition: background 0.15s ease, transform 0.12s ease;
+    }
+    .btn-primary:hover { background: #a7f3d0; transform: translateY(-1px); }
+    .btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 13px 20px;
+      border-radius: 6px;
+      border: 1px solid rgba(148, 163, 184, 0.35);
+      color: #e2e8f0;
+      font-weight: 600;
+      font-size: 0.92rem;
+      transition: border-color 0.15s ease, color 0.15s ease;
+    }
+    .btn-secondary:hover { border-color: var(--sky); color: #bae6fd; }
+    .hero-note {
+      margin-top: 14px;
+      font-size: 0.82rem;
+      color: var(--dim);
+      font-family: var(--mono);
+    }
+
+    .metrics {
+      margin-top: 34px;
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+      max-width: 520px;
+    }
+    .metric {
+      border-left: 2px solid rgba(52, 211, 153, 0.35);
+      padding-left: 14px;
+    }
+    .metric strong {
+      display: block;
+      font-size: 1.3rem;
+      color: var(--emerald-bright);
+    }
+    .metric.sky strong { color: var(--sky); }
+    .metric.violet strong { color: var(--violet); }
+    .metric span {
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      letter-spacing: 0.16em;
+      color: var(--dim);
+    }
+
+    /* Topology Panel */
+    .topology {
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: rgba(6, 10, 14, 0.95);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+      overflow: hidden;
+    }
+    .topo-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.6);
+    }
+    .dots { display: flex; gap: 7px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; }
+    .dot.r { background: #f87171; }
+    .dot.y { background: #fde047; }
+    .dot.g { background: #6ee7b7; }
+    .topo-label {
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--dim);
+    }
+    .topo-body { padding: 20px; display: grid; gap: 14px; }
+    .node-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+    .node-box {
+      padding: 13px;
+      border-radius: 8px;
+      border: 1px solid var(--border-emerald);
+      background: var(--emerald-soft);
+    }
+    .node-box.sky {
+      border-color: rgba(56, 189, 248, 0.35);
+      background: var(--sky-soft);
+    }
+    .node-box h4 { margin: 0; font-size: 0.85rem; color: #fff; }
+    .node-box p { margin: 2px 0 0; font-size: 0.74rem; color: var(--muted); }
+    .mesh-bus {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 10px 14px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.65);
+      font-size: 0.78rem;
+    }
+    .mesh-bus code { font-family: var(--mono); color: var(--sky); font-size: 0.74rem; }
+    .chunks-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .chunk-box {
+      padding: 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.45);
+    }
+    .chunk-box span {
+      display: block;
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      color: var(--dim);
+      margin-bottom: 8px;
+    }
+    .shards {
+      display: grid;
+      grid-template-columns: repeat(7, 1fr);
+      gap: 4px;
+    }
+    .shard { height: 18px; border-radius: 3px; background: rgba(56, 189, 248, 0.65); }
+    .shard.p { background: rgba(110, 231, 183, 0.8); }
+    .providers-row {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+      text-align: center;
+      font-size: 0.74rem;
+      color: var(--muted);
+    }
+    .providers-row div {
+      padding: 9px 6px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.4);
+    }
+
+    /* Sections */
+    section.band {
+      padding: 72px 0;
+      border-top: 1px solid var(--border);
+    }
+    .section-eyebrow {
+      font-size: 0.74rem;
+      letter-spacing: 0.24em;
+      text-transform: uppercase;
+      color: var(--emerald);
+      margin: 0 0 8px;
+    }
+    h2 {
+      margin: 0;
+      font-size: clamp(1.7rem, 3vw, 2.35rem);
+      color: #fff;
+      letter-spacing: -0.02em;
+    }
+    .section-desc {
+      margin: 10px 0 0;
+      color: var(--muted);
+      max-width: 65ch;
+      font-size: 0.96rem;
+    }
+
+    /* Download cards */
+    .release-banner {
+      margin-top: 26px;
+      padding: 18px 22px;
+      border-radius: 10px;
+      border: 1px solid var(--border-emerald);
+      background: linear-gradient(135deg, rgba(52, 211, 153, 0.09), rgba(56, 189, 248, 0.05));
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .release-meta {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .tag-pill {
+      padding: 4px 10px;
+      border-radius: 4px;
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      font-weight: 700;
+      background: rgba(52, 211, 153, 0.15);
+      border: 1px solid var(--border-emerald);
+      color: var(--emerald-bright);
+    }
+
+    .dl-grid {
+      margin-top: 24px;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+    }
+    .dl-card {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 24px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      transition: border-color 0.15s ease;
+    }
+    .dl-card.detected {
+      border-color: rgba(52, 211, 153, 0.55);
+      box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.18);
+    }
+    .dl-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .dl-title h3 { margin: 0; font-size: 1.2rem; color: #fff; }
+    .dl-title p { margin: 2px 0 0; font-size: 0.78rem; color: var(--muted); }
+    .fmt-pill {
+      padding: 4px 9px;
+      border-radius: 4px;
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      border: 1px solid var(--border);
+      background: #0f172a;
+      color: #bae6fd;
+      white-space: nowrap;
+    }
+    .dl-summary { margin: 14px 0 12px; font-size: 0.89rem; color: #cbd5e1; }
+    .dl-list {
+      margin: 0;
+      padding-left: 18px;
+      color: var(--muted);
+      font-size: 0.8rem;
+      display: grid;
+      gap: 5px;
+    }
+    .dl-foot {
+      margin-top: 18px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+    }
+    .dl-filemeta {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 0.74rem;
+      color: var(--dim);
+      margin-bottom: 10px;
+    }
+    .dl-filemeta code { font-family: var(--mono); color: #cbd5e1; }
+    .dl-btns { display: flex; gap: 8px; flex-wrap: wrap; }
+    .dl-btn {
+      flex: 1;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 10px 14px;
+      border-radius: 6px;
+      font-size: 0.86rem;
+      font-weight: 600;
+      border: 1px solid var(--border-emerald);
+      background: var(--emerald-soft);
+      color: var(--emerald-bright);
+    }
+    .dl-card.detected .dl-btn {
+      background: var(--emerald-bright);
+      color: #020617;
+      border-color: transparent;
+    }
+    .dl-btn:hover { filter: brightness(1.08); }
+    .sha-btn {
+      display: inline-flex;
+      align-items: center;
+      padding: 10px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      color: var(--muted);
+    }
+    .sha-btn:hover { border-color: var(--sky); color: #bae6fd; }
+
+    /* Verify + Quickstart */
+    .two-col {
+      margin-top: 28px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 18px;
+    }
+    .panel {
+      padding: 24px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: #080b0f;
+    }
+    .panel h3 { margin: 0 0 8px; font-size: 1.08rem; color: #fff; }
+    .panel > p { margin: 0 0 16px; font-size: 0.86rem; color: var(--muted); }
+    .cmd-box {
+      padding: 12px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #040608;
+      margin-bottom: 12px;
+    }
+    .cmd-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.74rem;
+      color: var(--dim);
+      margin-bottom: 6px;
+    }
+    .copy-btn {
+      background: none;
+      border: none;
+      color: var(--emerald);
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      cursor: pointer;
+      padding: 0;
+    }
+    .cmd-box pre {
+      margin: 0;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      color: #bae6fd;
+    }
+    .steps-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      display: grid;
+      gap: 14px;
+    }
+    .steps-list li { display: flex; gap: 12px; align-items: flex-start; }
+    .step-num {
+      width: 26px;
+      height: 26px;
+      flex-shrink: 0;
+      border-radius: 999px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      font-weight: 700;
+      color: var(--emerald-bright);
+      background: var(--emerald-soft);
+      border: 1px solid var(--border-emerald);
+    }
+    .steps-list strong { display: block; font-size: 0.9rem; color: #fff; }
+    .steps-list span { font-size: 0.81rem; color: var(--muted); }
+
+    /* Features */
+    .feat-grid {
+      margin-top: 28px;
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .feat-card {
+      padding: 22px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+    }
+    .feat-tag {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      color: var(--emerald);
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+    }
+    .feat-card h3 { margin: 10px 0 8px; font-size: 1.08rem; color: #fff; }
+    .feat-card p { margin: 0; font-size: 0.86rem; color: var(--muted); line-height: 1.65; }
+
+    /* FAQ */
+    .faq-box {
+      margin-top: 24px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      overflow: hidden;
+    }
+    details {
+      padding: 18px 22px;
+      border-bottom: 1px solid var(--border);
+    }
+    details:last-child { border-bottom: none; }
+    summary {
+      cursor: pointer;
+      list-style: none;
+      font-weight: 600;
+      color: #fff;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+    summary::-webkit-details-marker { display: none; }
+    summary::after { content: "+"; color: var(--emerald); font-size: 1.2rem; }
+    details[open] summary::after { content: "-"; }
+    details p { margin: 12px 0 0; font-size: 0.88rem; color: var(--muted); }
+
+    footer {
+      position: relative;
+      z-index: 1;
+      border-top: 1px solid var(--border);
+      padding: 28px 0;
+      color: var(--dim);
+      font-size: 0.84rem;
+    }
+    .foot-inner {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 14px;
+    }
+    .foot-links { display: flex; gap: 20px; flex-wrap: wrap; }
+    .foot-links a:hover { color: var(--emerald); }
+
+    @media (max-width: 960px) {
+      .hero { grid-template-columns: 1fr; padding: 48px 0 40px; }
+      .feat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 720px) {
+      .nav-links { display: none; }
+      .dl-grid, .two-col, .feat-grid, .node-row, .chunks-grid { grid-template-columns: 1fr; }
+      .providers-row { grid-template-columns: 1fr 1fr; }
+      .metrics { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="backdrop"></div>
+
+  <header>
+    <div class="container nav">
+      <a href="#top" class="brand">
+        <svg width="30" height="30" viewBox="0 0 180 180" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+          <rect width="180" height="180" rx="37" fill="#6ee7b7" />
+          <g style="transform: scale(95%); transform-origin: center">
+            <path fill="#050708" d="M101.141 53H136.632C151.023 53 162.689 64.6662 162.689 79.0573V112.904H148.112V79.0573C148.112 78.7105 148.098 78.3662 148.072 78.0251L112.581 112.898C112.701 112.902 112.821 112.904 112.941 112.904H148.112V126.672H112.941C98.5504 126.672 86.5638 114.891 86.5638 100.5V66.7434H101.141V100.5C101.141 101.15 101.191 101.792 101.289 102.422L137.56 66.7816C137.255 66.7563 136.945 66.7434 136.632 66.7434H101.141V53Z" />
+            <path fill="#050708" d="M65.2926 124.136L14 66.7372H34.6355L64.7495 100.436V66.7372H80.1365V118.47C80.1365 126.278 70.4953 129.958 65.2926 124.136Z" />
+          </g>
+        </svg>
+        AETHER-OS
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#downloads">Downloads</a>
+        <a href="#features">Features</a>
+        <a href="#quickstart">Quickstart</a>
+        <a href="#faq">FAQ</a>
+        <a href="https://github.com/shivom007/aether-os" target="_blank" rel="noreferrer">GitHub</a>
+      </nav>
+      <a href="#downloads" class="nav-cta">Download Apps</a>
+    </div>
+  </header>
+
+  <main id="top" class="container">
+    <!-- Hero -->
+    <section class="hero">
+      <div>
+        <div class="badge">Desktop &amp; Android · Embedded iroh P2P Mesh</div>
+        <h1>Your files. Your keys. Every device &amp; cloud.</h1>
+        <p class="hero-sub">
+          Aether-OS turns Google Drive, Dropbox, S3/R2/B2, and your own PC &amp; Android folders into one encrypted, self-healing storage mesh — written in pure Rust.
+        </p>
+        <div class="hero-actions">
+          <a id="hero-primary-btn" href="#downloads" class="btn-primary">Download for Windows</a>
+          <a href="https://github.com/shivom007/aether-os/releases" target="_blank" rel="noreferrer" class="btn-secondary">View GitHub Releases</a>
+        </div>
+        <p id="hero-release-note" class="hero-note">Checking latest signed GitHub Release on shivom007/aether-os...</p>
+
+        <div class="metrics">
+          <div class="metric">
+            <strong>v3 Crypto</strong>
+            <span>Argon2id + AEAD</span>
+          </div>
+          <div class="metric sky">
+            <strong>RS(10,4)</strong>
+            <span>10 of 14 recover</span>
+          </div>
+          <div class="metric violet">
+            <strong>iroh P2P</strong>
+            <span>Zero-config QUIC</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="topology" aria-label="Architecture topology diagram">
+        <div class="topo-bar">
+          <div class="dots">
+            <span class="dot r"></span>
+            <span class="dot y"></span>
+            <span class="dot g"></span>
+          </div>
+          <span class="topo-label">live mesh topology</span>
+        </div>
+        <div class="topo-body">
+          <div class="node-row">
+            <div class="node-box">
+              <h4>Desktop Rust App</h4>
+              <p>Drive mount · Tray · Local folder</p>
+            </div>
+            <div class="node-box sky">
+              <h4>Android JNI App</h4>
+              <p>Peer Host · Biometric · SAF</p>
+            </div>
+          </div>
+          <div class="mesh-bus">
+            <span>Local VMK + Wrapped DEKs</span>
+            <code>iroh QUIC / TLS Sync</code>
+          </div>
+          <div class="chunks-grid">
+            <div class="chunk-box">
+              <span>chunk_0 (10+4 shards)</span>
+              <div class="shards">
+                <div class="shard"></div><div class="shard"></div><div class="shard"></div><div class="shard"></div><div class="shard"></div><div class="shard"></div><div class="shard"></div>
+                <div class="shard"></div><div class="shard"></div><div class="shard"></div><div class="shard p"></div><div class="shard p"></div><div class="shard p"></div><div class="shard p"></div>
+              </div>
+            </div>
+            <div class="chunk-box">
+              <span>chunk_1 (10+4 shards)</span>
+              <div class="shards">
+                <div class="shard"></div><div class="shard"></div><div class="shard"></div><div class="shard"></div><div class="shard"></div><div class="shard"></div><div class="shard"></div>
+                <div class="shard"></div><div class="shard"></div><div class="shard"></div><div class="shard p"></div><div class="shard p"></div><div class="shard p"></div><div class="shard p"></div>
+              </div>
+            </div>
+          </div>
+          <div class="providers-row">
+            <div>Google Drive</div>
+            <div>Dropbox</div>
+            <div>S3 / R2 / B2</div>
+            <div>Peer Folders</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Downloads -->
+    <section id="downloads" class="band">
+      <p class="section-eyebrow">Official Releases</p>
+      <h2>Download Aether-OS Apps</h2>
+      <p class="section-desc">
+        Every installer packages the audited pure-Rust storage, erasure coding, and embedded P2P engine. Release artifacts and SHA-256 digests are served directly from GitHub Releases.
+      </p>
+
+      <div class="release-banner">
+        <div class="release-meta">
+          <span id="release-tag-pill" class="tag-pill">Latest Release</span>
+          <span id="release-date-text" style="font-size: 0.86rem; color: #cbd5e1;">Desktop (.msi, .deb, .dmg) &amp; Android (.apk)</span>
+        </div>
+        <a href="https://github.com/shivom007/aether-os/releases" target="_blank" rel="noreferrer" class="sha-btn">
+          Browse All Releases &rarr;
+        </a>
+      </div>
+
+      <div id="platform-grid" class="dl-grid"></div>
+    </section>
+
+    <!-- Verification & Quickstart -->
+    <section id="quickstart" class="band">
+      <p class="section-eyebrow">Verify &amp; Pair</p>
+      <h2>Checksum verification &amp; 60-second setup</h2>
+      <div class="two-col">
+        <div class="panel">
+          <h3>Verify SHA-256 Checksums</h3>
+          <p>Validate any downloaded installer against its companion <code>.sha256</code> file before installing.</p>
+          <div class="cmd-box">
+            <div class="cmd-top">
+              <span>Windows PowerShell</span>
+              <button type="button" class="copy-btn" data-copy-target="cmd-ps">Copy</button>
+            </div>
+            <pre id="cmd-ps">Get-FileHash -Algorithm SHA256 .\aether-os-0.1.0-x86_64.msi</pre>
+          </div>
+          <div class="cmd-box" style="margin-bottom: 0;">
+            <div class="cmd-top">
+              <span>Linux / macOS Shell</span>
+              <button type="button" class="copy-btn" data-copy-target="cmd-bash">Copy</button>
+            </div>
+            <pre id="cmd-bash">sha256sum -c aether-os-0.1.0-amd64.deb.sha256</pre>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h3>Connect Desktop &amp; Android</h3>
+          <p>Sync cloud credentials, vaults, and direct folder access without central accounts.</p>
+          <ol class="steps-list">
+            <li>
+              <span class="step-num">1</span>
+              <div>
+                <strong>Install Desktop &amp; Android APK</strong>
+                <span>Install the Windows <code>.msi</code> (includes <code>aether-cli</code>) and sideload <code>app-release.apk</code> on Android 8.0+.</span>
+              </div>
+            </li>
+            <li>
+              <span class="step-num">2</span>
+              <div>
+                <strong>Scan Single-Use QR Code</strong>
+                <span>Generate a QR code on Desktop and scan it from Android Settings. Keys exchange directly over embedded <code>iroh</code> P2P or Tailscale.</span>
+              </div>
+            </li>
+            <li>
+              <span class="step-num">3</span>
+              <div>
+                <strong>Create Vaults, Check Pieces &amp; Stream</strong>
+                <span>Distribute shards across Drive, Dropbox, S3, or local folders, export a printed Recovery Kit, and stream 4K seekable media anywhere.</span>
+              </div>
+            </li>
+          </ol>
+        </div>
+      </div>
+    </section>
+
+    <!-- Features -->
+    <section id="features" class="band">
+      <p class="section-eyebrow">Capabilities</p>
+      <h2>Built for full storage sovereignty</h2>
+      <div class="feat-grid">
+        <article class="feat-card">
+          <div class="feat-tag">01 · Zero-Knowledge</div>
+          <h3>Local Rust v3 Encryption</h3>
+          <p>Argon2id derives keys locally while per-file wrapped DEKs protect every chunk before anything touches local disk or cloud providers.</p>
+        </article>
+        <article class="feat-card">
+          <div class="feat-tag">02 · Peer-to-Peer</div>
+          <h3>Embedded iroh + Tailscale Mesh</h3>
+          <p>Access Desktop folders from Android and Phone folders from Desktop automatically via NAT hole-punching &amp; encrypted QUIC relays.</p>
+        </article>
+        <article class="feat-card">
+          <div class="feat-tag">03 · Self-Healing</div>
+          <h3>Check Pieces &amp; RS(10,4)</h3>
+          <p>Verify BLAKE3 shard digests across multi-cloud vaults and automatically reconstruct missing or corrupted shards with Reed-Solomon parity.</p>
+        </article>
+        <article class="feat-card">
+          <div class="feat-tag">04 · Mobility</div>
+          <h3>Migrate Storage Live</h3>
+          <p>Move encrypted chunks seamlessly between Google Drive, Dropbox, S3/R2, local PC folders, and Android storage without re-uploading plaintext.</p>
+        </article>
+        <article class="feat-card">
+          <div class="feat-tag">05 · Recovery</div>
+          <h3>Zero-Knowledge Recovery Kits</h3>
+          <p>Generate printable AETH-XXXX recovery QR sheets wrapped to your VMK alongside Windows Credential Manager and Android Biometric unlock.</p>
+        </article>
+        <article class="feat-card">
+          <div class="feat-tag">06 · Native I/O</div>
+          <h3>Drive Mount &amp; Seekable 4K</h3>
+          <p>Mount Desktop vaults as a native OS drive and seek through large encrypted videos smoothly on both Windows Desktop and Android ExoPlayer.</p>
+        </article>
+      </div>
+    </section>
+
+    <!-- FAQ -->
+    <section id="faq" class="band">
+      <p class="section-eyebrow">FAQ</p>
+      <h2>Common questions</h2>
+      <div class="faq-box">
+        <details>
+          <summary>Do I need Tailscale running for Desktop and Android to connect?</summary>
+          <p>No. Aether-OS embeds <code>iroh</code> QUIC P2P directly in both apps. If Tailscale is active, it uses Tailscale first and fails over automatically to direct <code>iroh</code> connections whenever Tailscale is off.</p>
+        </details>
+        <details>
+          <summary>What happens if a cloud account or phone goes offline?</summary>
+          <p>Multi-cloud <code>RS(10,4)</code> vaults only need 10 of 14 shards to reconstruct files, and <strong>Check pieces</strong> repairs missing shards once back online. Single-cloud vaults remain safely stored on their assigned provider.</p>
+        </details>
+        <details>
+          <summary>Can I move vaults between my phone, PC, and cloud drives later?</summary>
+          <p>Yes. Use <strong>Migrate storage</strong> on any unlocked vault to move shards to another provider or convert between single-provider (1+0) and multi-cloud (K+M) layouts.</p>
+        </details>
+        <details>
+          <summary>Are my passphrases ever sent to GitHub or external servers?</summary>
+          <p>Never. Encryption keys remain on your devices and optionally in OS-backed secure storage. Only printed/saved Recovery Kits (<code>AETH-XXXX-...</code>) can unlock a vault if you forget its passphrase.</p>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container foot-inner">
+      <span>Aether-OS · Your keys. Your data.</span>
+      <div class="foot-links">
+        <a href="#downloads">Downloads</a>
+        <a href="https://github.com/shivom007/aether-os/releases" target="_blank" rel="noreferrer">GitHub Releases</a>
+        <a href="https://github.com/shivom007/aether-os" target="_blank" rel="noreferrer">Source Repository</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var REPO = "shivom007/aether-os";
+      var RELEASES_URL = "https://github.com/" + REPO + "/releases";
+      var LATEST_URL = RELEASES_URL + "/latest";
+      var API_URL = "https://api.github.com/repos/" + REPO + "/releases/latest";
+
+      var PLATFORMS = [
+        {
+          id: "windows",
+          name: "Windows Desktop",
+          osLabel: "Windows 10 / 11 (x64)",
+          format: ".msi Installer",
+          defaultFile: "aether-os-0.1.0-x86_64.msi",
+          reqs: "Win 10/11 64-bit",
+          summary: "Full Rust Desktop GUI + aether-cli, native Windows drive mount, system tray, and encrypted peer server.",
+          highlights: [
+            "Embedded iroh QUIC P2P + Tailscale TLS mesh",
+            "Seekable encrypted 4K video & WebDAV drive mount",
+            "Recovery Kit HTML/QR export & live storage migration"
+          ],
+          exts: [".msi", ".exe"]
+        },
+        {
+          id: "android",
+          name: "Android App",
+          osLabel: "Android 8.0+ (ARM64 / x86_64)",
+          format: "Signed .apk",
+          defaultFile: "app-release.apk",
+          reqs: "Android 8.0 (API 26)+",
+          summary: "Jetpack Compose UI backed by pure-Rust JNI with biometric unlock and background peer hosting.",
+          highlights: [
+            "Biometric / Keystore vault unlock & offline recovery kits",
+            "Peer Host Service shares phone folders over iroh P2P",
+            "Single-use encrypted QR pairing & ExoPlayer seeking"
+          ],
+          exts: [".apk"]
+        },
+        {
+          id: "linux",
+          name: "Linux Desktop",
+          osLabel: "Ubuntu / Debian (x64)",
+          format: ".deb Package",
+          defaultFile: "aether-os-0.1.0-amd64.deb",
+          reqs: "Ubuntu 22.04+ / Debian 12+",
+          summary: "Native Rust Desktop GUI + CLI built for Wayland and X11 with embedded P2P sync.",
+          highlights: [
+            "Identical zero-knowledge v3 & RS(10,4) Rust engine",
+            "Wayland & X11 support with dark/light themes",
+            "Direct catalog sync with Windows & Android peers"
+          ],
+          exts: [".deb", ".appimage"]
+        },
+        {
+          id: "macos",
+          name: "macOS Universal",
+          osLabel: "Apple Silicon & Intel",
+          format: ".dmg Image",
+          defaultFile: "aether-os-0.1.0-universal.dmg",
+          reqs: "macOS 13 Ventura+",
+          summary: "Universal desktop app bundle with Metal rendering and zero-config cross-device vault syncing.",
+          highlights: [
+            "Apple Silicon + Intel universal binary",
+            "Embedded iroh P2P hole-punching & TLS sync",
+            "Google Drive, Dropbox, S3, R2, B2 & local folders"
+          ],
+          exts: [".dmg"]
+        }
+      ];
+
+      function detectOS() {
+        var ua = (navigator.userAgent || "").toLowerCase();
+        if (ua.indexOf("android") !== -1) return "android";
+        if (ua.indexOf("win") !== -1) return "windows";
+        if (ua.indexOf("mac os") !== -1 || ua.indexOf("macintosh") !== -1) return "macos";
+        if (ua.indexOf("linux") !== -1 || ua.indexOf("x11") !== -1) return "linux";
+        return "windows";
+      }
+
+      function formatBytes(bytes) {
+        if (!bytes || bytes <= 0) return "";
+        var units = ["B", "KB", "MB", "GB"];
+        var v = bytes;
+        var i = 0;
+        while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+        return v.toFixed(i === 0 ? 0 : 1) + " " + units[i];
+      }
+
+      function matchAsset(assets, platform) {
+        var primary = null;
+        for (var i = 0; i < platform.exts.length; i++) {
+          var ext = platform.exts[i];
+          for (var j = 0; j < assets.length; j++) {
+            var n = assets[j].name.toLowerCase();
+            if (n.endsWith(ext) && !n.endsWith(".sha256")) {
+              primary = assets[j];
+              break;
+            }
+          }
+          if (primary) break;
+        }
+        var checksum = null;
+        if (primary) {
+          var target = primary.name.toLowerCase();
+          for (var k = 0; k < assets.length; k++) {
+            var cn = assets[k].name.toLowerCase();
+            if (cn === target + ".sha256" || (cn.indexOf(target) !== -1 && cn.endsWith(".sha256"))) {
+              checksum = assets[k];
+              break;
+            }
+          }
+        }
+        return { primary: primary, checksum: checksum };
+      }
+
+      var detected = detectOS();
+
+      function render(release) {
+        var assets = (release && Array.isArray(release.assets)) ? release.assets : [];
+        var grid = document.getElementById("platform-grid");
+        grid.innerHTML = "";
+
+        var recPlatform = PLATFORMS[0];
+        for (var r = 0; r < PLATFORMS.length; r++) {
+          if (PLATFORMS[r].id === detected) { recPlatform = PLATFORMS[r]; break; }
+        }
+        var recMatch = matchAsset(assets, recPlatform);
+
+        var heroBtn = document.getElementById("hero-primary-btn");
+        heroBtn.textContent = "Download for " + recPlatform.name.replace(" Desktop", "").replace(" Universal", "").replace(" App", "");
+        heroBtn.href = recMatch.primary ? recMatch.primary.browser_download_url : "#downloads";
+
+        var note = document.getElementById("hero-release-note");
+        var tagPill = document.getElementById("release-tag-pill");
+        var dateEl = document.getElementById("release-date-text");
+        if (release && release.tag_name) {
+          tagPill.textContent = release.tag_name;
+          var dt = release.published_at ? new Date(release.published_at).toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" }) : "";
+          dateEl.textContent = dt ? ("Published " + dt + " · Signed GitHub Release") : "Signed GitHub Release";
+          note.textContent = "Latest release " + release.tag_name + " detected — ready for " + recPlatform.name + ".";
+        } else {
+          note.textContent = "Builds hosted on GitHub Releases (" + REPO + ").";
+        }
+
+        if (recMatch.primary) {
+          document.getElementById("cmd-ps").textContent = "Get-FileHash -Algorithm SHA256 .\\" + recMatch.primary.name;
+        }
+
+        PLATFORMS.forEach(function (p) {
+          var m = matchAsset(assets, p);
+          var isDet = p.id === detected;
+          var card = document.createElement("article");
+          card.className = "dl-card" + (isDet ? " detected" : "");
+
+          var href = m.primary ? m.primary.browser_download_url : LATEST_URL;
+          var fileLabel = m.primary ? m.primary.name : p.defaultFile;
+          var sizeStr = (m.primary && m.primary.size) ? " (" + formatBytes(m.primary.size) + ")" : "";
+          var listItems = p.highlights.map(function (h) { return "<li>" + h + "</li>"; }).join("");
+          var shaHtml = m.checksum ? '<a class="sha-btn" href="' + m.checksum.browser_download_url + '">.sha256</a>' : "";
+          var btnLabel = m.primary ? ("Download " + p.format) : "Get on GitHub Releases";
+
+          card.innerHTML =
+            '<div>' +
+              '<div class="dl-head">' +
+                '<div class="dl-title"><h3>' + p.name + '</h3><p>' + p.osLabel + '</p></div>' +
+                '<span class="fmt-pill">' + p.format + '</span>' +
+              '</div>' +
+              '<p class="dl-summary">' + p.summary + '</p>' +
+              '<ul class="dl-list">' + listItems + '</ul>' +
+            '</div>' +
+            '<div class="dl-foot">' +
+              '<div class="dl-filemeta"><code>' + fileLabel + sizeStr + '</code><span>' + p.reqs + '</span></div>' +
+              '<div class="dl-btns">' +
+                '<a class="dl-btn" href="' + href + '"' + (m.primary ? '' : ' target="_blank" rel="noreferrer"') + '>' + btnLabel + '</a>' +
+                shaHtml +
+              '</div>' +
+            '</div>';
+
+          grid.appendChild(card);
+        });
+      }
+
+      render(null);
+
+      fetch(API_URL, { headers: { Accept: "application/vnd.github+json" } })
+        .then(function (res) { return res.ok ? res.json() : null; })
+        .then(function (data) { if (data && Array.isArray(data.assets)) render(data); })
+        .catch(function () {});
+
+      document.querySelectorAll("[data-copy-target]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          var id = btn.getAttribute("data-copy-target");
+          var target = document.getElementById(id);
+          if (!target || !navigator.clipboard) return;
+          navigator.clipboard.writeText(target.textContent).then(function () {
+            var orig = btn.textContent;
+            btn.textContent = "Copied";
+            setTimeout(function () { btn.textContent = orig; }, 1600);
+          });
+        });
+      });
+    })();
+  </script>
+</body>
+</html>

@@ -44,7 +44,7 @@ class AetherCoreUnitTest {
             provJson,
             AetherEngineJson.listProvidersType()
         ).getOrThrow()
-        assertEquals("Peer storage (Tailscale)", provs[0].kindLabel)
+        assertEquals("Peer storage (P2P)", provs[0].kindLabel)
         assertEquals("Google Drive", provs[1].kindLabel)
     }
 

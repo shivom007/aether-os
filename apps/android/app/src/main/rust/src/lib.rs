@@ -16,16 +16,18 @@ use aether_engine::{AetherEngine, TransferKind, TransferStage, UploadOptions};
 use aether_media::{AetherSeekableStream, LocalRangeBridge};
 use aether_providers::{
     bytes_to_stream, exchange_oauth_code, is_loopback_endpoint_url, open_peer_transport_blob,
-    seal_peer_transport_blob, start_pkce_loopback, validate_endpoint_url, validate_shard_name,
-    LocalFsProvider, OAuthProviderKind, PeerTlsIdentity, ProviderConfig, ProviderError,
-    StorageProvider, PEER_BLOB_ACCEPT_ENC_HEADER, PEER_BLOB_ENC_HEADER,
+    seal_peer_transport_blob, set_global_iroh_endpoint, start_pkce_loopback, validate_endpoint_url,
+    validate_shard_name, IrohPeerEndpoint, LocalFsProvider, OAuthProviderKind, PeerTlsIdentity,
+    ProviderConfig, ProviderError, StorageProvider, PEER_BLOB_ACCEPT_ENC_HEADER,
+    PEER_BLOB_ENC_HEADER,
 };
 use aether_store::{CatalogSnapshot, MemorySecretStore, PeerConfigRecord, SyncPairedDeviceEntry};
 use aether_sync::{
-    generate_random_secret_b64url, hash_bearer_token, load_or_create_node_tls_identity,
-    open_json_bundle, seal_json_bundle, serve_tls_router, verify_pairing_proof, PairRequest,
-    PairResponseBundle, PairingPayload, PeerClient, PeerHealthResponse, PeerSyncRequest,
-    PeerSyncResponse, SealedPairResponse, SyncedProviderPayload,
+    generate_random_secret_b64url, hash_bearer_token, load_or_create_iroh_endpoint,
+    load_or_create_node_tls_identity, open_json_bundle, seal_json_bundle, serve_iroh_router,
+    serve_tls_router, verify_pairing_proof, PairRequest, PairResponseBundle, PairingPayload,
+    PeerClient, PeerHealthResponse, PeerSyncRequest, PeerSyncResponse, SealedPairResponse,
+    SyncedProviderPayload,
 };
 use aether_vfs::{EncryptedWriteStaging, StagingId};
 use axum::body::Body;
@@ -111,10 +113,12 @@ struct AndroidEngineState {
     db_path: String,
     default_device_name: String,
     tls_identity: PeerTlsIdentity,
+    iroh_endpoint: Option<Arc<IrohPeerEndpoint>>,
     peer_server_slot: Arc<AsyncMutex<Option<RunningMobileServer>>>,
     mobile_peer_port: Arc<AtomicU16>,
     mobile_peer_host: Arc<Mutex<Option<String>>>,
     mobile_allow_lan: Arc<std::sync::atomic::AtomicBool>,
+    mobile_bound_loopback: Arc<std::sync::atomic::AtomicBool>,
     mobile_active_pairing: Arc<Mutex<Option<MobileActivePairing>>>,
     saf_read_streams: Arc<Mutex<HashMap<i64, AetherSeekableStream>>>,
     saf_write_staging: Arc<EncryptedWriteStaging>,
@@ -146,19 +150,47 @@ fn is_tailscale_ipv4_str(raw: &str) -> Option<Ipv4Addr> {
     }
 }
 
+fn iroh_info_of(ep: Option<&Arc<IrohPeerEndpoint>>) -> Option<(String, Option<String>)> {
+    ep.map(|e| (e.node_id(), e.relay_url()))
+}
+
+fn resolve_mobile_advertised_url(
+    port: u16,
+    peer_host: &Mutex<Option<String>>,
+    allow_lan: bool,
+    bound_loopback: bool,
+    iroh_endpoint: Option<&Arc<IrohPeerEndpoint>>,
+) -> Option<String> {
+    if port == 0 {
+        return None;
+    }
+    if !bound_loopback {
+        if let Ok(guard) = peer_host.lock() {
+            if let Some(host) = guard.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if is_tailscale_ipv4_str(host).is_some() || allow_lan {
+                    return Some(format!("https://{host}:{port}"));
+                }
+            }
+        }
+    }
+    iroh_endpoint
+        .as_ref()
+        .map(|ep| format!("iroh://{}", ep.node_id()))
+}
+
 fn get_mobile_peer_base_url() -> Option<String> {
     let guard = state_cell().lock().ok()?;
     let st = guard.as_ref()?;
     let port = st.mobile_peer_port.load(Ordering::Relaxed);
-    if port == 0 {
-        return None;
-    }
-    let host = st.mobile_peer_host.lock().ok()?.clone()?;
-    let trimmed = host.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(format!("https://{trimmed}:{port}"))
+    let allow_lan = st.mobile_allow_lan.load(Ordering::Relaxed);
+    let bound_loopback = st.mobile_bound_loopback.load(Ordering::Relaxed);
+    resolve_mobile_advertised_url(
+        port,
+        &st.mobile_peer_host,
+        allow_lan,
+        bound_loopback,
+        st.iroh_endpoint.as_ref(),
+    )
 }
 
 fn set_mobile_peer_host(host: &str) {
@@ -497,6 +529,7 @@ async fn apply_synced_providers(
     origin_device_id: Option<&str>,
     providers: &[SyncedProviderPayload],
     self_base_url: Option<&str>,
+    self_iroh_node_id: Option<&str>,
 ) -> Result<usize, String> {
     let normalized_self = self_base_url.map(|u| u.trim_end_matches('/'));
     let mut count = 0usize;
@@ -504,8 +537,15 @@ async fn apply_synced_providers(
         if matches!(sp.config, ProviderConfig::Local { .. }) {
             continue;
         }
-        if let ProviderConfig::RemotePeer { ref base_url, .. } = sp.config {
-            if normalized_self == Some(base_url.trim_end_matches('/')) {
+        if let ProviderConfig::RemotePeer {
+            ref base_url,
+            ref iroh_node_id,
+            ..
+        } = sp.config
+        {
+            if normalized_self == Some(base_url.trim_end_matches('/'))
+                || (self_iroh_node_id.is_some() && iroh_node_id.as_deref() == self_iroh_node_id)
+            {
                 continue;
             }
             validate_endpoint_url(base_url, !is_loopback_endpoint_url(base_url))
@@ -531,6 +571,7 @@ async fn apply_synced_providers(
     Ok(count)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn build_mobile_export_providers(
     engine: &AetherEngine,
     device_name: &str,
@@ -538,12 +579,15 @@ async fn build_mobile_export_providers(
     wire_key_b64: Option<&str>,
     self_cert_sha256: Option<&str>,
     mobile_base_url: Option<&str>,
+    self_iroh: Option<(&str, Option<&str>)>,
 ) -> Result<Vec<SyncedProviderPayload>, String> {
     let raw_providers = engine
         .store()
         .export_providers_with_sync_keys()
         .await
         .map_err(|e| e.to_string())?;
+    let self_iroh_id = self_iroh.map(|(id, _)| id);
+    let self_iroh_relay = self_iroh.and_then(|(_, r)| r);
     let mut out = Vec::new();
     for (prov, sync_key, cfg_json) in raw_providers {
         let Ok(cfg) = serde_json::from_slice::<ProviderConfig>(&cfg_json) else {
@@ -567,6 +611,8 @@ async fn build_mobile_export_providers(
                             auth_token: device_token.to_owned(),
                             cert_sha256: self_cert_sha256.map(ToOwned::to_owned),
                             wire_key_b64: wire_key_b64.map(ToOwned::to_owned),
+                            iroh_node_id: self_iroh_id.map(ToOwned::to_owned),
+                            iroh_relay_url: self_iroh_relay.map(ToOwned::to_owned),
                         },
                     });
                 }
@@ -574,14 +620,16 @@ async fn build_mobile_export_providers(
             ProviderConfig::RemotePeer {
                 ref base_url,
                 ref auth_token,
+                ref iroh_node_id,
                 ..
             } => {
                 // Forward transitive RemotePeer endpoints from other devices in the mesh,
-                // omitting legacy or invalid cleartext remote URLs.
+                // omitting legacy or invalid cleartext remote URLs and our own self endpoint.
                 let peer_norm = base_url.trim().trim_end_matches('/');
                 let self_norm = mobile_base_url.map(|u| u.trim().trim_end_matches('/'));
                 if !peer_norm.is_empty()
                     && self_norm != Some(peer_norm)
+                    && (self_iroh_id.is_none() || iroh_node_id.as_deref() != self_iroh_id)
                     && !auth_token.trim().is_empty()
                     && validate_endpoint_url(base_url, !is_loopback_endpoint_url(base_url)).is_ok()
                 {
@@ -634,10 +682,82 @@ async fn export_mobile_catalog_snapshot(engine: &AetherEngine) -> Result<Catalog
     Ok(snapshot)
 }
 
+async fn resolve_upstream_iroh(
+    engine: &AetherEngine,
+    peer_cfg: &PeerConfigRecord,
+) -> (Option<String>, Option<String>) {
+    if peer_cfg.iroh_node_id.is_some() {
+        return (peer_cfg.iroh_node_id.clone(), peer_cfg.iroh_relay_url.clone());
+    }
+    let upstream_norm = peer_cfg.peer_url.trim().trim_end_matches('/');
+    let Ok(list) = engine.store().export_providers_with_sync_keys().await else {
+        return (None, None);
+    };
+    for (_prov, _sk, cfg_json) in list {
+        if let Ok(ProviderConfig::RemotePeer {
+            base_url,
+            iroh_node_id: Some(nid),
+            iroh_relay_url,
+            ..
+        }) = serde_json::from_slice::<ProviderConfig>(&cfg_json)
+        {
+            if base_url.trim().trim_end_matches('/') == upstream_norm && !nid.trim().is_empty() {
+                let _ = engine
+                    .store()
+                    .update_peer_iroh(Some(&nid), iroh_relay_url.as_deref())
+                    .await;
+                return (Some(nid), iroh_relay_url);
+            }
+        }
+    }
+    (None, None)
+}
+
+async fn backfill_upstream_iroh(
+    engine: &AetherEngine,
+    peer_url: &str,
+    resp_node_id: Option<&str>,
+    resp_relay_url: Option<&str>,
+    remote_providers: &[SyncedProviderPayload],
+) {
+    let mut nid = resp_node_id.map(str::trim).filter(|s| !s.is_empty());
+    let mut rurl = resp_relay_url.map(str::trim).filter(|s| !s.is_empty());
+    if nid.is_none() {
+        let target_norm = peer_url.trim().trim_end_matches('/');
+        for sp in remote_providers {
+            if let ProviderConfig::RemotePeer {
+                ref base_url,
+                ref iroh_node_id,
+                ref iroh_relay_url,
+                ..
+            } = sp.config
+            {
+                if base_url.trim().trim_end_matches('/') == target_norm {
+                    if let Some(found) = iroh_node_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        nid = Some(found);
+                        rurl = rurl.or_else(|| {
+                            iroh_relay_url
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if nid.is_some() || rurl.is_some() {
+        let _ = engine.store().update_peer_iroh(nid, rurl).await;
+    }
+}
+
 async fn sync_with_upstream_peer_once(
     engine: AetherEngine,
     self_base_url: Option<String>,
     self_cert_sha256: Option<String>,
+    iroh_endpoint: Option<Arc<IrohPeerEndpoint>>,
 ) {
     let Ok(Some(peer_cfg)) = engine.store().load_peer_config().await else {
         return;
@@ -649,6 +769,8 @@ async fn sync_with_upstream_peer_once(
         .transport_key
         .as_deref()
         .unwrap_or(&peer_cfg.device_token);
+    let self_iroh = iroh_info_of(iroh_endpoint.as_ref());
+    let self_iroh_id = self_iroh.as_ref().map(|(id, _)| id.as_str());
     let Ok(outgoing_providers) = build_mobile_export_providers(
         &engine,
         &peer_cfg.device_name,
@@ -656,29 +778,45 @@ async fn sync_with_upstream_peer_once(
         Some(wire_key),
         self_cert_sha256.as_deref(),
         self_base_url.as_deref(),
+        self_iroh.as_ref().map(|(id, r)| (id.as_str(), r.as_deref())),
     )
     .await
     else {
         return;
     };
-    let Ok(client) = PeerClient::for_pinned(peer_cfg.cert_sha256.as_deref()) else {
+    let Ok(mut client) = PeerClient::for_pinned(peer_cfg.cert_sha256.as_deref()) else {
         return;
     };
+    if let Some(ep) = iroh_endpoint {
+        client = client.with_iroh_endpoint(ep);
+    }
+    let (up_nid, up_relay) = resolve_upstream_iroh(&engine, &peer_cfg).await;
+    let fallback_iroh = up_nid.as_deref().map(|nid| (nid, up_relay.as_deref()));
     if let Ok((sync_resp, remote_providers)) = client
-        .sync_with_desktop_keys(
+        .sync_with_desktop_keys_with_iroh(
             &peer_cfg.peer_url,
             &peer_cfg.device_token,
             wire_key,
             local_snapshot,
             &outgoing_providers,
+            fallback_iroh,
         )
         .await
     {
+        backfill_upstream_iroh(
+            &engine,
+            &peer_cfg.peer_url,
+            sync_resp.iroh_node_id.as_deref(),
+            sync_resp.iroh_relay_url.as_deref(),
+            &remote_providers,
+        )
+        .await;
         let _ = apply_synced_providers(
             &engine,
             None,
             &remote_providers,
             self_base_url.as_deref(),
+            self_iroh_id,
         )
         .await;
         let _ = engine
@@ -697,6 +835,9 @@ struct MobilePeerState {
     engine: AetherEngine,
     peer_port: Arc<AtomicU16>,
     peer_host: Arc<Mutex<Option<String>>>,
+    allow_lan: Arc<std::sync::atomic::AtomicBool>,
+    bound_loopback: Arc<std::sync::atomic::AtomicBool>,
+    iroh_endpoint: Option<Arc<IrohPeerEndpoint>>,
     active_pairing: Arc<Mutex<Option<MobileActivePairing>>>,
     tls_cert_sha256: String,
     default_device_name: String,
@@ -707,12 +848,15 @@ struct MobilePeerState {
 impl MobilePeerState {
     fn base_url(&self) -> Option<String> {
         let port = self.peer_port.load(Ordering::Relaxed);
-        let guard = self.peer_host.lock().ok()?;
-        let host = guard.as_deref()?.trim();
-        if host.is_empty() || port == 0 {
-            return None;
-        }
-        Some(format!("https://{host}:{port}"))
+        let allow_lan = self.allow_lan.load(Ordering::Relaxed);
+        let bound_loopback = self.bound_loopback.load(Ordering::Relaxed);
+        resolve_mobile_advertised_url(
+            port,
+            &self.peer_host,
+            allow_lan,
+            bound_loopback,
+            self.iroh_endpoint.as_ref(),
+        )
     }
 }
 
@@ -869,11 +1013,17 @@ async fn mobile_health_handler(
         .map(|p| p.device_name)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| state.default_device_name.clone());
+    let (iroh_node_id, iroh_relay_url) = match iroh_info_of(state.iroh_endpoint.as_ref()) {
+        Some((nid, r)) => (Some(nid), r),
+        None => (None, None),
+    };
     Ok(Json(PeerHealthResponse {
         ok: true,
         app: "aether-os".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         desktop_name: device_name,
+        iroh_node_id,
+        iroh_relay_url,
     }))
 }
 
@@ -951,6 +1101,7 @@ async fn mobile_pair_handler(
         .map_err(|e| mobile_api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let self_url = state.base_url();
+    let self_iroh = iroh_info_of(state.iroh_endpoint.as_ref());
     let providers = build_mobile_export_providers(
         &state.engine,
         &session.host_name,
@@ -958,6 +1109,7 @@ async fn mobile_pair_handler(
         Some(&transport_key),
         Some(&state.tls_cert_sha256),
         self_url.as_deref(),
+        self_iroh.as_ref().map(|(id, r)| (id.as_str(), r.as_deref())),
     )
     .await
     .map_err(|e| mobile_api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -966,10 +1118,17 @@ async fn mobile_pair_handler(
         .await
         .map_err(|e| mobile_api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
+    let (iroh_node_id, iroh_relay_url) = match self_iroh {
+        Some((nid, r)) => (Some(nid), r),
+        None => (None, None),
+    };
+
     let bundle = PairResponseBundle {
         device_token,
         transport_key_b64: Some(transport_key),
         cert_sha256: Some(state.tls_cert_sha256.clone()),
+        iroh_node_id,
+        iroh_relay_url,
         providers,
         catalog,
     };
@@ -980,6 +1139,7 @@ async fn mobile_pair_handler(
         state.engine.clone(),
         self_url,
         Some(state.tls_cert_sha256.clone()),
+        state.iroh_endpoint.clone(),
     ));
 
     Ok(Json(SealedPairResponse {
@@ -1001,6 +1161,8 @@ async fn mobile_sync_handler(
         .map(|z| z.as_str())
         .unwrap_or(&peer_auth.token);
     let self_url = state.base_url();
+    let self_iroh = iroh_info_of(state.iroh_endpoint.as_ref());
+    let self_iroh_id = self_iroh.as_ref().map(|(id, _)| id.as_str());
 
     if let Some(enc) = req.encrypted_providers_b64.as_deref() {
         let incoming_providers: Vec<SyncedProviderPayload> =
@@ -1011,6 +1173,7 @@ async fn mobile_sync_handler(
             peer_auth.device_id.as_deref(),
             &incoming_providers,
             self_url.as_deref(),
+            self_iroh_id,
         )
         .await
         .map_err(|e| mobile_api_err(StatusCode::CONFLICT, e))?;
@@ -1033,6 +1196,7 @@ async fn mobile_sync_handler(
         Some(wire_key),
         Some(&state.tls_cert_sha256),
         self_url.as_deref(),
+        self_iroh.as_ref().map(|(id, r)| (id.as_str(), r.as_deref())),
     )
     .await
     .map_err(|e| mobile_api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -1050,12 +1214,20 @@ async fn mobile_sync_handler(
         state.engine.clone(),
         self_url,
         Some(state.tls_cert_sha256.clone()),
+        state.iroh_endpoint.clone(),
     ));
+
+    let (iroh_node_id, iroh_relay_url) = match self_iroh {
+        Some((nid, r)) => (Some(nid), r),
+        None => (None, None),
+    };
 
     Ok(Json(PeerSyncResponse {
         catalog,
         encrypted_providers_b64,
         server_time,
+        iroh_node_id,
+        iroh_relay_url,
     }))
 }
 
@@ -1233,9 +1405,12 @@ fn resolve_mobile_bind_ip(peer_host: &Mutex<Option<String>>, allow_lan: bool) ->
 async fn start_mobile_peer_server(
     engine: AetherEngine,
     tls_identity: PeerTlsIdentity,
+    iroh_endpoint: Option<Arc<IrohPeerEndpoint>>,
     default_device_name: String,
     peer_port: Arc<AtomicU16>,
     peer_host: Arc<Mutex<Option<String>>>,
+    allow_lan: Arc<std::sync::atomic::AtomicBool>,
+    bound_loopback: Arc<std::sync::atomic::AtomicBool>,
     bind_ip: IpAddr,
     active_pairing: Arc<Mutex<Option<MobileActivePairing>>>,
     shutdown: CancellationToken,
@@ -1263,21 +1438,42 @@ async fn start_mobile_peer_server(
         Some(l) => l,
         None => match TcpListener::bind(SocketAddr::new(bind_ip, 0)).await {
             Ok(l) => l,
+            Err(e) if !bind_ip.is_loopback() => {
+                tracing::warn!(error = %e, %bind_ip, "Requested Android peer bind unavailable; falling back to loopback listener");
+                match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], DEFAULT_MOBILE_PEER_PORT))).await {
+                    Ok(l) => l,
+                    Err(_) => match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await {
+                        Ok(l) => l,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "Failed to bind Android mobile fallback loopback peer server");
+                            return None;
+                        }
+                    },
+                }
+            }
             Err(e) => {
                 tracing::warn!(error = %e, %bind_ip, "Failed to bind Android mobile TLS peer server");
                 return None;
             }
         },
     };
-    let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+    let actual_addr = match listener.local_addr() {
+        Ok(addr) => addr,
+        Err(_) => return None,
+    };
+    let port = actual_addr.port();
     if port == 0 {
         return None;
     }
+    bound_loopback.store(actual_addr.ip().is_loopback(), Ordering::Relaxed);
     peer_port.store(port, Ordering::Relaxed);
     let state = MobilePeerState {
         engine,
         peer_port: Arc::clone(&peer_port),
         peer_host,
+        allow_lan,
+        bound_loopback,
+        iroh_endpoint: iroh_endpoint.clone(),
         active_pairing,
         tls_cert_sha256: tls_identity.cert_sha256_b64.clone(),
         default_device_name,
@@ -1298,7 +1494,13 @@ async fn start_mobile_peer_server(
         .with_state(state);
 
     let handle = tokio::spawn(async move {
-        serve_tls_router(listener, tls_cfg, app, shutdown).await;
+        let tls_fut = serve_tls_router(listener, tls_cfg, app.clone(), shutdown.clone());
+        if let Some(ep) = iroh_endpoint {
+            let iroh_fut = serve_iroh_router(ep, app, shutdown);
+            let _ = tokio::join!(tls_fut, iroh_fut);
+        } else {
+            tls_fut.await;
+        }
         let _ = peer_port.compare_exchange(port, 0, Ordering::Relaxed, Ordering::Relaxed);
     });
     Some((port, handle))
@@ -1365,6 +1567,7 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeI
         let mobile_peer_host = Arc::new(Mutex::new(None));
         let mobile_active_pairing = Arc::new(Mutex::new(None));
         let mobile_allow_lan = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mobile_bound_loopback = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let saf_stage_dir = Path::new(&db)
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -1376,7 +1579,7 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeI
         );
         saf_write_staging.purge();
 
-        let (engine, tls_identity, shutdown, info) = rt.block_on(async {
+        let (engine, tls_identity, iroh_endpoint, shutdown, info) = rt.block_on(async {
             if let Some(parent) = Path::new(&db).parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
                 let _ = aether_crypto::restrict_path_owner_only(parent);
@@ -1417,6 +1620,17 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeI
                 .await
                 .map_err(|e| format!("node TLS init failed: {e}"))?;
 
+            let iroh_endpoint = match load_or_create_iroh_endpoint(engine.store()).await {
+                Ok(ep) => {
+                    set_global_iroh_endpoint(Arc::clone(&ep));
+                    Some(ep)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "Failed to bind Android embedded iroh P2P endpoint; continuing with TLS-only");
+                    None
+                }
+            };
+
             let shutdown = CancellationToken::new();
             let _worker = engine.spawn_worker_loop(shutdown.clone());
             let _maint = engine.spawn_maintenance_loop(
@@ -1441,6 +1655,7 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeI
             Ok::<_, String>((
                 engine.clone(),
                 tls_identity,
+                iroh_endpoint,
                 shutdown,
                 EngineInfoDto {
                     db_path: db.clone(),
@@ -1467,10 +1682,12 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeI
             db_path: info.db_path.clone(),
             default_device_name,
             tls_identity,
+            iroh_endpoint,
             peer_server_slot: Arc::new(AsyncMutex::new(None)),
             mobile_peer_port: Arc::new(AtomicU16::new(0)),
             mobile_peer_host,
             mobile_allow_lan,
+            mobile_bound_loopback,
             mobile_active_pairing,
             saf_read_streams: Arc::new(Mutex::new(HashMap::new())),
             saf_write_staging,
@@ -2458,7 +2675,19 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeS
     let res: Result<bool, String> = (|| {
         let want_enabled = enabled == JNI_TRUE;
         let want_lan = allow_lan == JNI_TRUE;
-        let (engine, tls_id, default_device_name, peer_port, peer_host, allow_lan_flag, active_pairing, server_slot, root_shutdown) = {
+        let (
+            engine,
+            tls_id,
+            iroh_endpoint,
+            default_device_name,
+            peer_port,
+            peer_host,
+            allow_lan_flag,
+            bound_loopback_flag,
+            active_pairing,
+            server_slot,
+            root_shutdown,
+        ) = {
             let guard = state_cell()
                 .lock()
                 .map_err(|_| "engine state lock poisoned".to_owned())?;
@@ -2468,10 +2697,12 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeS
             (
                 st.engine.clone(),
                 st.tls_identity.clone(),
+                st.iroh_endpoint.clone(),
                 st.default_device_name.clone(),
                 Arc::clone(&st.mobile_peer_port),
                 Arc::clone(&st.mobile_peer_host),
                 Arc::clone(&st.mobile_allow_lan),
+                Arc::clone(&st.mobile_bound_loopback),
                 Arc::clone(&st.mobile_active_pairing),
                 Arc::clone(&st.peer_server_slot),
                 st.shutdown.clone(),
@@ -2489,6 +2720,8 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeS
                         && !running.task.is_finished()
                     {
                         peer_port.store(running.port, Ordering::Relaxed);
+                        bound_loopback_flag
+                            .store(running.bind_ip.is_loopback(), Ordering::Relaxed);
                         return Ok(true);
                     }
                 }
@@ -2511,9 +2744,12 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeS
             let started = start_mobile_peer_server(
                 engine,
                 tls_id,
+                iroh_endpoint,
                 default_device_name,
                 peer_port,
                 peer_host,
+                allow_lan_flag,
+                bound_loopback_flag,
                 desired_bind_ip,
                 active_pairing,
                 srv_shutdown.clone(),
@@ -2568,21 +2804,30 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeP
 
         let payload = PairingPayload::parse(&raw_code).map_err(|e| e.to_string())?;
         let peer_url = payload.url.trim_end_matches('/').to_owned();
-        let (engine, self_cert_sha256) = {
+        let (engine, self_cert_sha256, iroh_ep) = {
             let guard = state_cell()
                 .lock()
                 .map_err(|_| "engine state lock poisoned".to_owned())?;
             let st = guard
                 .as_ref()
                 .ok_or_else(|| "AetherEngine is not initialized yet".to_owned())?;
-            (st.engine.clone(), st.tls_identity.cert_sha256_b64.clone())
+            (
+                st.engine.clone(),
+                st.tls_identity.cert_sha256_b64.clone(),
+                st.iroh_endpoint.clone(),
+            )
         };
         let self_base_url = get_mobile_peer_base_url();
+        let self_iroh = iroh_info_of(iroh_ep.as_ref());
+        let self_iroh_id = self_iroh.as_ref().map(|(id, _)| id.as_str());
         let rt = runtime()?;
 
         rt.block_on(async {
-            let client = PeerClient::for_pinned(payload.cert_sha256.as_deref())
+            let mut client = PeerClient::for_pinned(payload.cert_sha256.as_deref())
                 .map_err(|e| e.to_string())?;
+            if let Some(ref ep) = iroh_ep {
+                client = client.with_iroh_endpoint(Arc::clone(ep));
+            }
             let (bundle, desktop_name) = client
                 .pair_with_desktop(&payload, device_id.trim(), device_name.trim())
                 .await
@@ -2591,6 +2836,8 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeP
             let device_token = bundle.device_token;
             let transport_key = bundle.transport_key_b64;
             let pinned_cert = bundle.cert_sha256.or(payload.cert_sha256);
+            let peer_iroh_node_id = bundle.iroh_node_id.or(payload.iroh_node_id);
+            let peer_iroh_relay_url = bundle.iroh_relay_url.or(payload.iroh_relay_url);
             let now = chrono::Utc::now().to_rfc3339();
             engine
                 .store()
@@ -2601,6 +2848,8 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeP
                     device_token: device_token.clone(),
                     transport_key: transport_key.clone(),
                     cert_sha256: pinned_cert.clone(),
+                    iroh_node_id: peer_iroh_node_id.clone(),
+                    iroh_relay_url: peer_iroh_relay_url.clone(),
                     last_sync_at: Some(now),
                 })
                 .await
@@ -2611,6 +2860,7 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeP
                 None,
                 &bundle.providers,
                 self_base_url.as_deref(),
+                self_iroh_id,
             )
             .await?;
             let stats = engine
@@ -2619,9 +2869,14 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeP
                 .await
                 .map_err(|e| e.to_string())?;
 
-            // Push Android's local storage provider + catalog immediately if our peer IP is known.
-            let sync_client = PeerClient::for_pinned(pinned_cert.as_deref())
-                .unwrap_or(client);
+            // Push Android's local storage provider + catalog immediately if peer hosting is active.
+            let mut sync_client = PeerClient::for_pinned(pinned_cert.as_deref()).unwrap_or(client);
+            if let Some(ref ep) = iroh_ep {
+                sync_client = sync_client.with_iroh_endpoint(Arc::clone(ep));
+            }
+            let fallback_iroh = peer_iroh_node_id
+                .as_deref()
+                .map(|nid| (nid, peer_iroh_relay_url.as_deref()));
             let wire_key = transport_key.as_deref().unwrap_or(&device_token);
             if self_base_url.is_some() {
                 if let Ok(local_snapshot) = export_mobile_catalog_snapshot(&engine).await {
@@ -2632,16 +2887,18 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeP
                         Some(wire_key),
                         Some(&self_cert_sha256),
                         self_base_url.as_deref(),
+                        self_iroh.as_ref().map(|(id, r)| (id.as_str(), r.as_deref())),
                     )
                     .await
                     {
                         if let Ok((sync_resp, remote_providers)) = sync_client
-                            .sync_with_desktop_keys(
+                            .sync_with_desktop_keys_with_iroh(
                                 &peer_url,
                                 &device_token,
                                 wire_key,
                                 local_snapshot,
                                 &mobile_providers,
+                                fallback_iroh,
                             )
                             .await
                         {
@@ -2650,6 +2907,7 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeP
                                 None,
                                 &remote_providers,
                                 self_base_url.as_deref(),
+                                self_iroh_id,
                             )
                             .await;
                             let _ = engine
@@ -2681,7 +2939,7 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeS
     _class: JClass<'local>,
 ) -> jstring {
     let res: Result<SyncResultDto, String> = (|| {
-        let (engine, self_cert_sha256, default_device_name) = {
+        let (engine, self_cert_sha256, default_device_name, iroh_ep) = {
             let guard = state_cell()
                 .lock()
                 .map_err(|_| "engine state lock poisoned".to_owned())?;
@@ -2692,9 +2950,12 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeS
                 st.engine.clone(),
                 st.tls_identity.cert_sha256_b64.clone(),
                 st.default_device_name.clone(),
+                st.iroh_endpoint.clone(),
             )
         };
         let self_base_url = get_mobile_peer_base_url();
+        let self_iroh = iroh_info_of(iroh_ep.as_ref());
+        let self_iroh_id = self_iroh.as_ref().map(|(id, _)| id.clone());
         let rt = runtime()?;
         rt.block_on(async {
             let peer_opt = engine
@@ -2709,19 +2970,32 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeS
             let upstream_norm = peer_opt
                 .as_ref()
                 .map(|p| p.peer_url.trim().trim_end_matches('/').to_owned());
+            let upstream_iroh_id = peer_opt
+                .as_ref()
+                .and_then(|p| p.iroh_node_id.clone());
 
             let raw_providers = engine
                 .store()
                 .export_providers_with_sync_keys()
                 .await
                 .map_err(|e| e.to_string())?;
-            let mut extra_peers: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
+            struct AndroidExtraPeer {
+                base_url: String,
+                auth_token: String,
+                cert_sha256: Option<String>,
+                wire_key_b64: Option<String>,
+                iroh_node_id: Option<String>,
+                iroh_relay_url: Option<String>,
+            }
+            let mut extra_peers: Vec<AndroidExtraPeer> = Vec::new();
             for (_prov, _sync_key, cfg_json) in raw_providers {
                 let Ok(ProviderConfig::RemotePeer {
                     base_url,
                     auth_token,
                     cert_sha256,
                     wire_key_b64,
+                    iroh_node_id,
+                    iroh_relay_url,
                     ..
                 }) = serde_json::from_slice::<ProviderConfig>(&cfg_json)
                 else {
@@ -2730,13 +3004,25 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeS
                 let norm = base_url.trim().trim_end_matches('/').to_owned();
                 if norm.is_empty()
                     || self_norm.as_deref() == Some(norm.as_str())
+                    || (self_iroh_id.is_some() && iroh_node_id == self_iroh_id)
                     || upstream_norm.as_deref() == Some(norm.as_str())
+                    || (upstream_iroh_id.is_some() && iroh_node_id == upstream_iroh_id)
                     || auth_token.trim().is_empty()
                 {
                     continue;
                 }
-                if !extra_peers.iter().any(|(u, _, _, _)| u == &norm) {
-                    extra_peers.push((norm, auth_token, cert_sha256, wire_key_b64));
+                if !extra_peers
+                    .iter()
+                    .any(|p| p.base_url == norm || (p.iroh_node_id.is_some() && p.iroh_node_id == iroh_node_id))
+                {
+                    extra_peers.push(AndroidExtraPeer {
+                        base_url: norm,
+                        auth_token,
+                        cert_sha256,
+                        wire_key_b64,
+                        iroh_node_id,
+                        iroh_relay_url,
+                    });
                 }
             }
 
@@ -2769,8 +3055,11 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeS
             let mut last_err: Option<String> = None;
 
             if let Some(ref peer_cfg) = peer_opt {
-                let client = PeerClient::for_pinned(peer_cfg.cert_sha256.as_deref())
+                let mut client = PeerClient::for_pinned(peer_cfg.cert_sha256.as_deref())
                     .map_err(|e| e.to_string())?;
+                if let Some(ref ep) = iroh_ep {
+                    client = client.with_iroh_endpoint(Arc::clone(ep));
+                }
                 let wire_key = peer_cfg
                     .transport_key
                     .as_deref()
@@ -2783,24 +3072,37 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeS
                     Some(wire_key),
                     Some(&self_cert_sha256),
                     self_base_url.as_deref(),
+                    self_iroh.as_ref().map(|(id, r)| (id.as_str(), r.as_deref())),
                 )
                 .await?;
+                let (up_nid, up_relay) = resolve_upstream_iroh(&engine, peer_cfg).await;
+                let fallback_iroh = up_nid.as_deref().map(|nid| (nid, up_relay.as_deref()));
                 match client
-                    .sync_with_desktop_keys(
+                    .sync_with_desktop_keys_with_iroh(
                         &peer_cfg.peer_url,
                         &peer_cfg.device_token,
                         wire_key,
                         local_snapshot,
                         &outgoing_providers,
+                        fallback_iroh,
                     )
                     .await
                 {
                     Ok((sync_resp, remote_providers)) => {
+                        backfill_upstream_iroh(
+                            &engine,
+                            &peer_cfg.peer_url,
+                            sync_resp.iroh_node_id.as_deref(),
+                            sync_resp.iroh_relay_url.as_deref(),
+                            &remote_providers,
+                        )
+                        .await;
                         let pcount = apply_synced_providers(
                             &engine,
                             None,
                             &remote_providers,
                             self_base_url.as_deref(),
+                            self_iroh_id.as_deref(),
                         )
                         .await?;
                         let stats = engine
@@ -2828,8 +3130,8 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeS
             }
 
             let mut extra_changes = 0usize;
-            for (peer_url, peer_token, peer_cert_sha256, peer_wire_key) in extra_peers {
-                let client = match PeerClient::for_pinned(peer_cert_sha256.as_deref()) {
+            for target in extra_peers {
+                let mut client = match PeerClient::for_pinned(target.cert_sha256.as_deref()) {
                     Ok(c) => c,
                     Err(e) => {
                         if last_err.is_none() {
@@ -2838,13 +3140,16 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeS
                         continue;
                     }
                 };
-                let wire_key = peer_wire_key.as_deref().unwrap_or(&peer_token);
+                if let Some(ref ep) = iroh_ep {
+                    client = client.with_iroh_endpoint(Arc::clone(ep));
+                }
+                let wire_key = target.wire_key_b64.as_deref().unwrap_or(&target.auth_token);
                 let local_snapshot = export_mobile_catalog_snapshot(&engine).await?;
                 let self_access_token = peer_opt
                     .as_ref()
                     .map(|p| p.device_token.as_str())
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(peer_token.as_str());
+                    .unwrap_or(target.auth_token.as_str());
                 let self_wire_key = peer_opt
                     .as_ref()
                     .and_then(|p| p.transport_key.as_deref())
@@ -2856,15 +3161,21 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeS
                     Some(self_wire_key),
                     Some(&self_cert_sha256),
                     self_base_url.as_deref(),
+                    self_iroh.as_ref().map(|(id, r)| (id.as_str(), r.as_deref())),
                 )
                 .await?;
+                let fallback_iroh = target
+                    .iroh_node_id
+                    .as_deref()
+                    .map(|nid| (nid, target.iroh_relay_url.as_deref()));
                 match client
-                    .sync_with_desktop_keys(
-                        &peer_url,
-                        &peer_token,
+                    .sync_with_desktop_keys_with_iroh(
+                        &target.base_url,
+                        &target.auth_token,
                         wire_key,
                         local_snapshot,
                         &outgoing_providers,
+                        fallback_iroh,
                     )
                     .await
                 {
@@ -2874,6 +3185,7 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeS
                             None,
                             &remote_providers,
                             self_base_url.as_deref(),
+                            self_iroh_id.as_deref(),
                         )
                         .await?;
                         let stats = engine
@@ -2911,6 +3223,7 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeS
                     engine.clone(),
                     self_base_url.clone(),
                     Some(self_cert_sha256.clone()),
+                    iroh_ep.clone(),
                 )
                 .await;
             }
@@ -2954,13 +3267,33 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeD
                     latency_ms: None,
                 });
             };
-            let client = PeerClient::for_pinned(peer.cert_sha256.as_deref())
+            let iroh_ep = state_cell()
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(|st| st.iroh_endpoint.clone()));
+            let mut client = PeerClient::for_pinned(peer.cert_sha256.as_deref())
                 .map_err(|e| e.to_string())?;
+            if let Some(ep) = iroh_ep {
+                client = client.with_iroh_endpoint(ep);
+            }
+            let (up_nid, up_relay) = resolve_upstream_iroh(&engine, &peer).await;
+            let fallback_iroh = up_nid.as_deref().map(|nid| (nid, up_relay.as_deref()));
             let (online, latency_ms) = match client
-                .check_health_authed(&peer.peer_url, &peer.device_token)
+                .check_health_authed_with_iroh(&peer.peer_url, &peer.device_token, fallback_iroh)
                 .await
             {
-                Ok((_, ms)) => (true, Some(ms)),
+                Ok((health, ms)) => {
+                    if health.iroh_node_id.is_some() || health.iroh_relay_url.is_some() {
+                        let _ = engine
+                            .store()
+                            .update_peer_iroh(
+                                health.iroh_node_id.as_deref(),
+                                health.iroh_relay_url.as_deref(),
+                            )
+                            .await;
+                    }
+                    (true, Some(ms))
+                }
                 Err(_) => (false, None),
             };
             Ok(DesktopStatusDto {
@@ -3040,7 +3373,7 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeG
     prefer_direct: jboolean,
 ) -> jstring {
     let res: Result<GeneratedPairingCodeDto, String> = (|| {
-        let (engine, active_cell, self_base_url, self_cert_sha256, default_device_name) = {
+        let (engine, active_cell, self_base_url, self_cert_sha256, default_device_name, iroh_ep) = {
             let guard = state_cell()
                 .lock()
                 .map_err(|_| "engine state lock poisoned".to_owned())?;
@@ -3048,23 +3381,22 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeG
                 .as_ref()
                 .ok_or_else(|| "AetherEngine is not initialized yet".to_owned())?;
             let port = st.mobile_peer_port.load(Ordering::Relaxed);
-            let host_url = if port == 0 {
-                None
-            } else {
-                st.mobile_peer_host
-                    .lock()
-                    .ok()
-                    .and_then(|h| h.clone())
-                    .map(|h| h.trim().to_owned())
-                    .filter(|h| !h.is_empty())
-                    .map(|h| format!("https://{h}:{port}"))
-            };
+            let allow_lan = st.mobile_allow_lan.load(Ordering::Relaxed);
+            let bound_loopback = st.mobile_bound_loopback.load(Ordering::Relaxed);
+            let host_url = resolve_mobile_advertised_url(
+                port,
+                &st.mobile_peer_host,
+                allow_lan,
+                bound_loopback,
+                st.iroh_endpoint.as_ref(),
+            );
             (
                 st.engine.clone(),
                 Arc::clone(&st.mobile_active_pairing),
                 host_url,
                 st.tls_identity.cert_sha256_b64.clone(),
                 st.default_device_name.clone(),
+                st.iroh_endpoint.clone(),
             )
         };
         let force_direct = prefer_direct == JNI_TRUE;
@@ -3078,9 +3410,18 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeG
 
             if !force_direct {
                 if let Some(ref peer_cfg) = peer_opt {
-                    if let Ok(client) = PeerClient::for_pinned(peer_cfg.cert_sha256.as_deref()) {
+                    if let Ok(mut client) = PeerClient::for_pinned(peer_cfg.cert_sha256.as_deref()) {
+                        if let Some(ref ep) = iroh_ep {
+                            client = client.with_iroh_endpoint(Arc::clone(ep));
+                        }
+                        let (up_nid, up_relay) = resolve_upstream_iroh(&engine, peer_cfg).await;
+                        let fallback_iroh = up_nid.as_deref().map(|nid| (nid, up_relay.as_deref()));
                         if let Ok(resp) = client
-                            .request_delegated_pairing(&peer_cfg.peer_url, &peer_cfg.device_token)
+                            .request_delegated_pairing_with_iroh(
+                                &peer_cfg.peer_url,
+                                &peer_cfg.device_token,
+                                fallback_iroh,
+                            )
                             .await
                         {
                             return Ok(GeneratedPairingCodeDto {
@@ -3099,7 +3440,7 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeG
 
             let url = self_base_url.ok_or_else(|| {
                 if force_direct {
-                    "Turn on Peer Host Service and ensure Tailscale IP is active for direct phone-to-phone pairing".to_owned()
+                    "Turn on Peer Host Service for direct phone-to-phone P2P pairing".to_owned()
                 } else {
                     "Desktop is offline (or delegated pairing is disabled) and Phone Peer Host Service is not running".to_owned()
                 }
@@ -3111,6 +3452,11 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeG
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| default_device_name.clone());
 
+            let (iroh_node_id, iroh_relay_url) = match iroh_info_of(iroh_ep.as_ref()) {
+                Some((nid, r)) => (Some(nid), r),
+                None => (None, None),
+            };
+
             let pairing_id = Uuid::new_v4().to_string();
             let secret_b64 = generate_random_secret_b64url();
             let payload = PairingPayload {
@@ -3119,6 +3465,8 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeG
                 pairing_secret_b64: secret_b64.to_string(),
                 desktop_name: host_name.clone(),
                 cert_sha256: Some(self_cert_sha256),
+                iroh_node_id,
+                iroh_relay_url,
             };
             let secret = payload.secret_bytes().map_err(|e| e.to_string())?;
             let pairing_uri = payload.to_uri().map_err(|e| e.to_string())?;

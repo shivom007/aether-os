@@ -36,7 +36,7 @@ data class EngineProvider(
             "s3" -> "Amazon S3 / MinIO"
             "r2" -> "Cloudflare R2"
             "b2" -> "Backblaze B2"
-            "peer" -> "Peer storage (Tailscale)"
+            "peer" -> "Peer storage (P2P)"
             "local" -> "On-device storage"
             else -> kind
         }

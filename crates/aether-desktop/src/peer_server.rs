@@ -16,16 +16,17 @@ use aether_domain::ProviderKind;
 use aether_engine::AetherEngine;
 use aether_providers::{
     is_loopback_endpoint_url, open_peer_transport_blob, seal_peer_transport_blob,
-    validate_endpoint_url, validate_shard_name, LocalFsProvider, ProviderConfig, ProviderError,
-    StorageProvider, PEER_BLOB_ACCEPT_ENC_HEADER, PEER_BLOB_ENC_HEADER,
+    set_global_iroh_endpoint, validate_endpoint_url, validate_shard_name, IrohPeerEndpoint,
+    LocalFsProvider, ProviderConfig, ProviderError, StorageProvider, PEER_BLOB_ACCEPT_ENC_HEADER,
+    PEER_BLOB_ENC_HEADER,
 };
 use aether_store::{CatalogSnapshot, PairedDeviceRecord, SyncPairedDeviceEntry};
 use aether_sync::{
-    generate_random_secret_b64url, hash_bearer_token, load_or_create_node_tls_identity,
-    open_json_bundle, seal_json_bundle, serve_tls_router, verify_pairing_proof,
-    DelegatedPairingResponse, PairRequest, PairResponseBundle, PairingPayload, PeerClient,
-    PeerHealthResponse, PeerSyncRequest, PeerSyncResponse, SealedPairResponse,
-    SyncedProviderPayload,
+    generate_random_secret_b64url, hash_bearer_token, load_or_create_iroh_endpoint,
+    load_or_create_node_tls_identity, open_json_bundle, seal_json_bundle, serve_iroh_router,
+    serve_tls_router, verify_pairing_proof, DelegatedPairingResponse, PairRequest,
+    PairResponseBundle, PairingPayload, PeerClient, PeerHealthResponse, PeerSyncRequest,
+    PeerSyncResponse, SealedPairResponse, SyncedProviderPayload,
 };
 use aether_ui::{UiEvent, UiPairedDevice, UiPairingSession, UiPeerState, UiToastLevel};
 use axum::body::Body;
@@ -80,11 +81,16 @@ struct PeerServerInner {
     pairing_failures: AtomicU32,
     pairing_lockout_until: Mutex<Option<Instant>>,
     delegated_pairing_enabled: AtomicBool,
+    iroh_endpoint: Option<Arc<IrohPeerEndpoint>>,
     sync_notify: tokio::sync::broadcast::Sender<()>,
     focus_sink: Mutex<Option<(String, mpsc::UnboundedSender<UiEvent>)>>,
 }
 
-/// Handle controlling the embedded Desktop Tailscale/LAN peer sync server.
+fn self_iroh_info(ep: Option<&Arc<IrohPeerEndpoint>>) -> Option<(String, Option<String>)> {
+    ep.map(|e| (e.node_id(), e.relay_url()))
+}
+
+/// Handle controlling the embedded Tailscale / LAN / iroh P2P sync server.
 #[derive(Clone)]
 pub struct PeerServerHandle {
     engine: AetherEngine,
@@ -92,8 +98,8 @@ pub struct PeerServerHandle {
 }
 
 impl PeerServerHandle {
-    /// Start the embedded peer sync server (TLS + pinned Ed25519 cert) on `bind_addr`,
-    /// alongside a dedicated loopback-only `127.0.0.1` listener for `/local/focus`.
+    /// Start the embedded peer sync server (TLS + pinned Ed25519 cert + iroh P2P QUIC)
+    /// on `bind_addr`, alongside a dedicated loopback-only `127.0.0.1` listener for `/local/focus`.
     pub async fn start(
         engine: AetherEngine,
         bind_addr: SocketAddr,
@@ -104,12 +110,39 @@ impl PeerServerHandle {
         let tls_cfg = tls_identity.server_config()?;
         let cert_sha256 = tls_identity.cert_sha256_b64.clone();
 
-        let listener = TcpListener::bind(bind_addr).await?;
+        let listener = match TcpListener::bind(bind_addr).await {
+            Ok(l) => l,
+            Err(e) if !bind_addr.ip().is_loopback() => {
+                tracing::warn!(
+                    %bind_addr,
+                    error = %e,
+                    "Requested peer bind address unavailable; falling back to loopback listener"
+                );
+                let lo_same_port = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bind_addr.port());
+                match TcpListener::bind(lo_same_port).await {
+                    Ok(l) => l,
+                    Err(_) => {
+                        TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?
+                    }
+                }
+            }
+            Err(e) => return Err(Box::new(e)),
+        };
         let actual_addr = listener.local_addr()?;
-        let port = actual_addr.port();
 
         let focus_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
         let focus_port = focus_listener.local_addr()?.port();
+
+        let iroh_endpoint = match load_or_create_iroh_endpoint(engine.store()).await {
+            Ok(ep) => {
+                set_global_iroh_endpoint(Arc::clone(&ep));
+                Some(ep)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed to bind embedded iroh P2P endpoint; continuing with TLS-only peer server");
+                None
+            }
+        };
 
         let desktop_name = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
@@ -117,7 +150,12 @@ impl PeerServerHandle {
 
         let initial_url = advertised_url_override
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| detect_default_peer_url(port));
+            .unwrap_or_else(|| {
+                detect_default_peer_url_with_iroh(
+                    actual_addr,
+                    iroh_endpoint.as_ref().map(|e| e.node_id()).as_deref(),
+                )
+            });
 
         let (sync_notify, _) = tokio::sync::broadcast::channel(16);
         let inner = Arc::new(PeerServerInner {
@@ -130,6 +168,7 @@ impl PeerServerHandle {
             pairing_failures: AtomicU32::new(0),
             pairing_lockout_until: Mutex::new(None),
             delegated_pairing_enabled: AtomicBool::new(false),
+            iroh_endpoint: iroh_endpoint.clone(),
             sync_notify,
             focus_sink: Mutex::new(None),
         });
@@ -158,9 +197,18 @@ impl PeerServerHandle {
             .with_state(state);
 
         let peer_shutdown = shutdown.clone();
+        let tls_app = peer_app.clone();
         tokio::spawn(async move {
-            serve_tls_router(listener, tls_cfg, peer_app, peer_shutdown).await;
+            serve_tls_router(listener, tls_cfg, tls_app, peer_shutdown).await;
         });
+
+        if let Some(ep) = iroh_endpoint {
+            let iroh_shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                serve_iroh_router(Arc::clone(&ep), peer_app, iroh_shutdown).await;
+                ep.close().await;
+            });
+        }
 
         tokio::spawn(async move {
             let server = axum::serve(focus_listener, focus_app).with_graceful_shutdown(async move {
@@ -216,6 +264,27 @@ impl PeerServerHandle {
         &self.inner.cert_sha256
     }
 
+    /// Embedded `iroh` P2P endpoint ID (`EndpointId`) when bound.
+    #[allow(dead_code)]
+    pub fn iroh_node_id(&self) -> Option<String> {
+        self.inner.iroh_endpoint.as_ref().map(|e| e.node_id())
+    }
+
+    /// Embedded `iroh` home relay URL hint, if discovered.
+    #[allow(dead_code)]
+    pub fn iroh_relay_url(&self) -> Option<String> {
+        self.inner
+            .iroh_endpoint
+            .as_ref()
+            .and_then(|e| e.relay_url())
+    }
+
+    /// Embedded `iroh` P2P endpoint handle when bound.
+    #[allow(dead_code)]
+    pub fn iroh_endpoint(&self) -> Option<Arc<IrohPeerEndpoint>> {
+        self.inner.iroh_endpoint.clone()
+    }
+
     /// Current bound TCP port of the embedded TLS peer server.
     #[allow(dead_code)]
     pub fn listen_port(&self) -> u16 {
@@ -239,10 +308,12 @@ impl PeerServerHandle {
         self.inner.sync_notify.subscribe()
     }
 
-    /// Actively pull and merge catalog/provider updates from paired remote peers over HTTP.
+    /// Actively pull and merge catalog/provider updates from paired remote peers over TLS or `iroh` P2P.
     pub async fn sync_all_remote_peers(&self) -> Result<(usize, usize, usize), String> {
         let adv_url = self.advertised_url();
         let self_norm = adv_url.trim_end_matches('/');
+        let self_iroh = self_iroh_info(self.inner.iroh_endpoint.as_ref());
+        let self_iroh_id = self_iroh.as_ref().map(|(id, _)| id.as_str());
 
         let raw_providers = self
             .engine
@@ -251,24 +322,49 @@ impl PeerServerHandle {
             .await
             .map_err(|e| e.to_string())?;
 
-        let mut peer_endpoints: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
+        struct RemotePeerEndpoint {
+            base_url: String,
+            auth_token: String,
+            cert_sha256: Option<String>,
+            wire_key_b64: Option<String>,
+            iroh_node_id: Option<String>,
+            iroh_relay_url: Option<String>,
+        }
+
+        let mut peer_endpoints: Vec<RemotePeerEndpoint> = Vec::new();
         for (_prov, _sync_key, cfg_json) in raw_providers {
             let Ok(ProviderConfig::RemotePeer {
                 base_url,
                 auth_token,
                 cert_sha256,
                 wire_key_b64,
+                iroh_node_id,
+                iroh_relay_url,
                 ..
             }) = serde_json::from_slice::<ProviderConfig>(&cfg_json)
             else {
                 continue;
             };
             let normalized = base_url.trim().trim_end_matches('/').to_owned();
-            if normalized.is_empty() || normalized == self_norm || auth_token.trim().is_empty() {
+            if normalized.is_empty()
+                || normalized == self_norm
+                || auth_token.trim().is_empty()
+                || (self_iroh_id.is_some() && iroh_node_id.as_deref() == self_iroh_id)
+            {
                 continue;
             }
-            if !peer_endpoints.iter().any(|(u, _, _, _)| u == &normalized) {
-                peer_endpoints.push((normalized, auth_token, cert_sha256, wire_key_b64));
+            if !peer_endpoints
+                .iter()
+                .any(|p| p.base_url == normalized || (p.iroh_node_id.is_some() && p.iroh_node_id == iroh_node_id))
+            {
+                peer_endpoints.push(RemotePeerEndpoint {
+                    base_url: normalized,
+                    auth_token,
+                    cert_sha256,
+                    wire_key_b64,
+                    iroh_node_id,
+                    iroh_relay_url,
+                });
             }
         }
 
@@ -281,38 +377,60 @@ impl PeerServerHandle {
         let mut files_upserted = 0usize;
         let mut last_err: Option<String> = None;
 
-        for (base_url, auth_token, cert_sha256, wire_key_b64) in peer_endpoints {
-            let client = match PeerClient::for_pinned(cert_sha256.as_deref()) {
+        for target in peer_endpoints {
+            let mut client = match PeerClient::for_pinned(target.cert_sha256.as_deref()) {
                 Ok(c) => c,
                 Err(e) => {
                     last_err = Some(e.to_string());
                     continue;
                 }
             };
+            if let Some(ref ep) = self.inner.iroh_endpoint {
+                client = client.with_iroh_endpoint(Arc::clone(ep));
+            }
             let local_snapshot =
                 export_desktop_catalog_snapshot(&self.engine, &self.inner.desktop_name).await?;
-            let wire_key = wire_key_b64.as_deref().unwrap_or(&auth_token);
-            let desktop_providers = export_providers_for_peer(
+            let wire_key = target
+                .wire_key_b64
+                .as_deref()
+                .unwrap_or(&target.auth_token);
+            let desktop_providers = export_providers_for_peer_with_iroh(
                 &self.engine,
                 &adv_url,
-                &auth_token,
-                wire_key_b64.as_deref(),
+                &target.auth_token,
+                target.wire_key_b64.as_deref(),
                 Some(&self.inner.cert_sha256),
+                self_iroh
+                    .as_ref()
+                    .map(|(id, r)| (id.as_str(), r.as_deref())),
             )
             .await?;
 
+            let fallback_iroh = target
+                .iroh_node_id
+                .as_deref()
+                .map(|nid| (nid, target.iroh_relay_url.as_deref()));
+
             match client
-                .sync_with_desktop_keys(
-                    &base_url,
-                    &auth_token,
+                .sync_with_desktop_keys_with_iroh(
+                    &target.base_url,
+                    &target.auth_token,
                     wire_key,
                     local_snapshot,
                     &desktop_providers,
+                    fallback_iroh,
                 )
                 .await
             {
                 Ok((resp, remote_providers)) => {
-                    apply_peer_providers(&self.engine, None, &remote_providers, &adv_url).await?;
+                    apply_peer_providers_with_iroh(
+                        &self.engine,
+                        None,
+                        &remote_providers,
+                        &adv_url,
+                        self_iroh_id,
+                    )
+                    .await?;
                     let stats = self
                         .engine
                         .store()
@@ -413,12 +531,18 @@ fn generate_pairing_session_inner(
         .map(|g| g.clone())
         .unwrap_or_else(|_| format!("https://127.0.0.1:{}", inner.listen_addr.port()));
 
+    let (iroh_node_id, iroh_relay_url) = match inner.iroh_endpoint.as_ref() {
+        Some(ep) => (Some(ep.node_id()), ep.relay_url()),
+        None => (None, None),
+    };
     let payload = PairingPayload {
         url,
         pairing_id: pairing_id.clone(),
         pairing_secret_b64: secret_b64.to_string(),
         desktop_name: inner.desktop_name.clone(),
         cert_sha256: Some(inner.cert_sha256.clone()),
+        iroh_node_id,
+        iroh_relay_url,
     };
     let secret = payload.secret_bytes().map_err(|e| e.to_string())?;
     let pairing_uri = payload.to_uri().map_err(|e| e.to_string())?;
@@ -487,7 +611,15 @@ pub fn detect_tailscale_ipv4() -> Option<Ipv4Addr> {
     None
 }
 
-fn detect_default_peer_url(port: u16) -> String {
+fn detect_default_peer_url_with_iroh(actual_addr: SocketAddr, iroh_node_id: Option<&str>) -> String {
+    let port = actual_addr.port();
+    if actual_addr.ip().is_loopback() {
+        if let Some(nid) = iroh_node_id {
+            return format!("iroh://{nid}");
+        }
+        return format!("https://127.0.0.1:{port}");
+    }
+
     if let Some(ip) = detect_tailscale_ipv4() {
         return format!("https://{ip}:{port}");
     }
@@ -502,6 +634,10 @@ fn detect_default_peer_url(port: u16) -> String {
                 }
             }
         }
+    }
+
+    if let Some(nid) = iroh_node_id {
+        return format!("iroh://{nid}");
     }
 
     format!("https://127.0.0.1:{port}")
@@ -562,6 +698,7 @@ async fn export_desktop_catalog_snapshot(
     Ok(snapshot)
 }
 
+#[allow(dead_code)]
 async fn export_providers_for_peer(
     engine: &AetherEngine,
     advertised_url: &str,
@@ -569,7 +706,28 @@ async fn export_providers_for_peer(
     transport_key: Option<&str>,
     self_cert_sha256: Option<&str>,
 ) -> Result<Vec<SyncedProviderPayload>, String> {
+    export_providers_for_peer_with_iroh(
+        engine,
+        advertised_url,
+        device_token,
+        transport_key,
+        self_cert_sha256,
+        None,
+    )
+    .await
+}
+
+async fn export_providers_for_peer_with_iroh(
+    engine: &AetherEngine,
+    advertised_url: &str,
+    device_token: &str,
+    transport_key: Option<&str>,
+    self_cert_sha256: Option<&str>,
+    self_iroh: Option<(&str, Option<&str>)>,
+) -> Result<Vec<SyncedProviderPayload>, String> {
     let self_norm = advertised_url.trim().trim_end_matches('/');
+    let self_iroh_id = self_iroh.map(|(id, _)| id);
+    let self_iroh_relay = self_iroh.and_then(|(_, r)| r);
     let list = engine
         .store()
         .export_providers_with_sync_keys()
@@ -592,19 +750,23 @@ async fn export_providers_for_peer(
                         auth_token: device_token.to_owned(),
                         cert_sha256: self_cert_sha256.map(ToOwned::to_owned),
                         wire_key_b64: transport_key.map(ToOwned::to_owned),
+                        iroh_node_id: self_iroh_id.map(ToOwned::to_owned),
+                        iroh_relay_url: self_iroh_relay.map(ToOwned::to_owned),
                     },
                 });
             }
             ProviderConfig::RemotePeer {
                 ref base_url,
                 ref auth_token,
+                ref iroh_node_id,
                 ..
             } => {
                 // Forward transitive RemotePeer storage from other devices in the mesh,
-                // omitting legacy or invalid cleartext remote URLs.
+                // omitting legacy or invalid cleartext remote URLs and our own self endpoint.
                 let peer_norm = base_url.trim().trim_end_matches('/');
                 if !peer_norm.is_empty()
                     && peer_norm != self_norm
+                    && (self_iroh_id.is_none() || iroh_node_id.as_deref() != self_iroh_id)
                     && !auth_token.trim().is_empty()
                     && validate_endpoint_url(base_url, !is_loopback_endpoint_url(base_url)).is_ok()
                 {
@@ -634,11 +796,17 @@ async fn health_handler(
     headers: HeaderMap,
 ) -> Result<Json<PeerHealthResponse>, Response> {
     let _ = authenticate_bearer(&headers, &state.engine).await?;
+    let (iroh_node_id, iroh_relay_url) = match self_iroh_info(state.inner.iroh_endpoint.as_ref()) {
+        Some((nid, r)) => (Some(nid), r),
+        None => (None, None),
+    };
     Ok(Json(PeerHealthResponse {
         ok: true,
         app: "aether-os".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         desktop_name: state.inner.desktop_name.clone(),
+        iroh_node_id,
+        iroh_relay_url,
     }))
 }
 
@@ -748,12 +916,16 @@ async fn pair_handler(
         .map(|g| g.clone())
         .unwrap_or_else(|_| format!("https://127.0.0.1:{}", state.inner.listen_addr.port()));
 
-    let providers = export_providers_for_peer(
+    let self_iroh = self_iroh_info(state.inner.iroh_endpoint.as_ref());
+    let providers = export_providers_for_peer_with_iroh(
         &state.engine,
         &adv_url,
         &device_token,
         Some(&transport_key),
         Some(&state.inner.cert_sha256),
+        self_iroh
+            .as_ref()
+            .map(|(id, r)| (id.as_str(), r.as_deref())),
     )
     .await
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -762,10 +934,17 @@ async fn pair_handler(
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
+    let (iroh_node_id, iroh_relay_url) = match self_iroh {
+        Some((nid, r)) => (Some(nid), r),
+        None => (None, None),
+    };
+
     let bundle = PairResponseBundle {
         device_token,
         transport_key_b64: Some(transport_key),
         cert_sha256: Some(state.inner.cert_sha256.clone()),
+        iroh_node_id,
+        iroh_relay_url,
         providers,
         catalog,
     };
@@ -861,11 +1040,23 @@ fn validate_synced_provider_config(cfg: &ProviderConfig) -> Result<(), String> {
     }
 }
 
+#[allow(dead_code)]
 async fn apply_peer_providers(
     engine: &AetherEngine,
     caller_device_id: Option<&str>,
     incoming_providers: &[SyncedProviderPayload],
     self_adv_url: &str,
+) -> Result<bool, String> {
+    apply_peer_providers_with_iroh(engine, caller_device_id, incoming_providers, self_adv_url, None)
+        .await
+}
+
+async fn apply_peer_providers_with_iroh(
+    engine: &AetherEngine,
+    caller_device_id: Option<&str>,
+    incoming_providers: &[SyncedProviderPayload],
+    self_adv_url: &str,
+    self_iroh_node_id: Option<&str>,
 ) -> Result<bool, String> {
     let self_norm = self_adv_url.trim_end_matches('/');
     let mut reload_needed = false;
@@ -873,8 +1064,15 @@ async fn apply_peer_providers(
         if matches!(sp.config, ProviderConfig::Local { .. }) {
             continue;
         }
-        if let ProviderConfig::RemotePeer { ref base_url, .. } = sp.config {
-            if base_url.trim_end_matches('/') == self_norm {
+        if let ProviderConfig::RemotePeer {
+            ref base_url,
+            ref iroh_node_id,
+            ..
+        } = sp.config
+        {
+            if base_url.trim_end_matches('/') == self_norm
+                || (self_iroh_node_id.is_some() && iroh_node_id.as_deref() == self_iroh_node_id)
+            {
                 continue;
             }
         }
@@ -914,16 +1112,19 @@ async fn sync_handler(
         .read()
         .map(|g| g.clone())
         .unwrap_or_else(|_| format!("https://127.0.0.1:{}", state.inner.listen_addr.port()));
+    let self_iroh = self_iroh_info(state.inner.iroh_endpoint.as_ref());
+    let self_iroh_id = self_iroh.as_ref().map(|(id, _)| id.as_str());
 
     if let Some(enc) = req.encrypted_providers_b64.as_deref() {
         let incoming_providers: Vec<SyncedProviderPayload> =
             open_json_bundle(wire_key.as_bytes(), enc)
                 .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
-        apply_peer_providers(
+        apply_peer_providers_with_iroh(
             &state.engine,
             Some(&device.device_id),
             &incoming_providers,
             &adv_url,
+            self_iroh_id,
         )
         .await
         .map_err(|e| api_err(StatusCode::CONFLICT, e))?;
@@ -936,12 +1137,15 @@ async fn sync_handler(
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    let providers = export_providers_for_peer(
+    let providers = export_providers_for_peer_with_iroh(
         &state.engine,
         &adv_url,
         &token,
         transport_key.as_ref().map(|z| z.as_str()),
         Some(&state.inner.cert_sha256),
+        self_iroh
+            .as_ref()
+            .map(|(id, r)| (id.as_str(), r.as_deref())),
     )
     .await
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -957,10 +1161,17 @@ async fn sync_handler(
 
     let _ = state.inner.sync_notify.send(());
 
+    let (iroh_node_id, iroh_relay_url) = match self_iroh {
+        Some((nid, r)) => (Some(nid), r),
+        None => (None, None),
+    };
+
     Ok(Json(PeerSyncResponse {
         catalog,
         encrypted_providers_b64,
         server_time: Utc::now().to_rfc3339(),
+        iroh_node_id,
+        iroh_relay_url,
     }))
 }
 
@@ -1521,6 +1732,8 @@ mod tests {
                 auth_token: bundle_bc.device_token.clone(),
                 cert_sha256: Some(handle_b.cert_sha256().to_owned()),
                 wire_key_b64: bundle_bc.transport_key_b64.clone(),
+                iroh_node_id: None,
+                iroh_relay_url: None,
             },
         }];
         let c_snap = eng_c.store().export_catalog_snapshot().await.unwrap();
@@ -2032,6 +2245,8 @@ mod tests {
                 auth_token: "tok-a".into(),
                 cert_sha256: Some(handle.cert_sha256().to_owned()),
                 wire_key_b64: Some("wire-a".into()),
+                iroh_node_id: None,
+                iroh_relay_url: None,
             },
         };
         apply_peer_providers(&engine, Some("dev-a"), &[payload_a], &listen)
@@ -2048,11 +2263,177 @@ mod tests {
                 auth_token: "tok-evil".into(),
                 cert_sha256: Some(handle.cert_sha256().to_owned()),
                 wire_key_b64: Some("wire-evil".into()),
+                iroh_node_id: None,
+                iroh_relay_url: None,
             },
         };
         assert!(apply_peer_providers(&engine, Some("dev-b"), &[hijack], &listen)
             .await
             .is_err());
+
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn iroh_only_pairing_sync_and_blob_download_without_tailscale() {
+        let desk_dir = TempDir::new().unwrap();
+        let andr_dir = TempDir::new().unwrap();
+
+        let desk_secrets = Arc::new(MemorySecretStore::from_bytes([0x61u8; 32]));
+        let desk_engine = AetherEngine::open(&desk_dir.path().join("desktop.db"), desk_secrets)
+            .await
+            .unwrap();
+
+        let local_root = desk_dir.path().join("local_disk");
+        desk_engine
+            .add_provider(
+                ProviderKind::Local,
+                "Windows Local",
+                &ProviderConfig::Local {
+                    root_dir: local_root,
+                },
+            )
+            .await
+            .unwrap();
+
+        let shutdown = CancellationToken::new();
+        let peer_handle = PeerServerHandle::start(
+            desk_engine.clone(),
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            None,
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+
+        let peer_ep = peer_handle
+            .iroh_endpoint()
+            .expect("embedded iroh endpoint should bind");
+
+        // Force an unreachable HTTPS URL (simulating Tailscale turned off / stale 100.x IP)
+        // so pairing, catalog sync, and shard blob fetches MUST traverse embedded iroh P2P.
+        peer_handle.set_advertised_url("https://127.0.0.1:1".into());
+
+        let desk_prov = desk_engine.store().list_providers().await.unwrap()[0].clone();
+        let vol = desk_engine
+            .create_volume(
+                "No-Tailscale Vault",
+                "Accessible over iroh",
+                VolumeKind::Enterprise,
+                Some(desk_prov.id),
+                1,
+                0,
+                &SecretString::from("iroh-secret"),
+            )
+            .await
+            .unwrap();
+
+        let src_file = desk_dir.path().join("iroh_note.txt");
+        let payload_bytes = b"Aether-OS embedded iroh P2P shard roundtrip without Tailscale!";
+        tokio::fs::write(&src_file, payload_bytes).await.unwrap();
+        let uploaded = desk_engine
+            .upload_file(
+                &vol.id,
+                None,
+                &src_file,
+                "text/plain",
+                EngineUploadOptions::default(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let pairing = peer_handle.generate_pairing_session().unwrap();
+        let parsed = PairingPayload::parse(&pairing.pairing_uri).unwrap();
+        assert_eq!(parsed.iroh_node_id.as_deref(), Some(peer_ep.node_id().as_str()));
+
+        let client_ep = Arc::new(IrohPeerEndpoint::bind_local([0x63u8; 32]).await.unwrap());
+        client_ep.add_peer_addr(peer_ep.addr());
+        set_global_iroh_endpoint(Arc::clone(&client_ep));
+
+        let client = PeerClient::for_pinned(Some(peer_handle.cert_sha256()))
+            .unwrap()
+            .with_iroh_endpoint(Arc::clone(&client_ep));
+        let (bundle, _) = client
+            .pair_with_desktop(&parsed, "android-iroh-1", "Vivo I2401")
+            .await
+            .unwrap();
+        assert_eq!(bundle.iroh_node_id.as_deref(), Some(peer_ep.node_id().as_str()));
+        assert_eq!(bundle.providers.len(), 1);
+        let wire_key = bundle.transport_key_b64.as_deref().unwrap();
+
+        let andr_secrets = Arc::new(MemorySecretStore::from_bytes([0x62u8; 32]));
+        let andr_engine = AetherEngine::open(&andr_dir.path().join("android.db"), andr_secrets)
+            .await
+            .unwrap();
+
+        set_global_iroh_endpoint(Arc::clone(&client_ep));
+        apply_peer_providers(&andr_engine, None, &bundle.providers, "https://127.0.0.1:2")
+            .await
+            .unwrap();
+        andr_engine
+            .store()
+            .merge_catalog_snapshot(&bundle.catalog)
+            .await
+            .unwrap();
+
+        let andr_snap = andr_engine.store().export_catalog_snapshot().await.unwrap();
+        let (sync_resp, _) = client
+            .sync_with_desktop_keys_with_iroh(
+                "https://127.0.0.1:1",
+                &bundle.device_token,
+                wire_key,
+                andr_snap,
+                &[],
+                bundle
+                    .iroh_node_id
+                    .as_deref()
+                    .map(|nid| (nid, bundle.iroh_relay_url.as_deref())),
+            )
+            .await
+            .unwrap();
+        andr_engine
+            .store()
+            .merge_catalog_snapshot(&sync_resp.catalog)
+            .await
+            .unwrap();
+
+        andr_engine
+            .unlock_volume(&vol.id, &SecretString::from("iroh-secret"))
+            .await
+            .unwrap();
+        let out_path = andr_dir.path().join("downloaded_via_iroh.txt");
+        andr_engine
+            .download_file(uploaded.id, &out_path, CancellationToken::new())
+            .await
+            .unwrap();
+        let downloaded = tokio::fs::read(&out_path).await.unwrap();
+        assert_eq!(downloaded, payload_bytes);
+
+        client_ep.close().await;
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn dead_non_loopback_bind_falls_back_to_loopback_and_advertises_iroh() {
+        let desk_dir = TempDir::new().unwrap();
+        let desk_secrets = Arc::new(MemorySecretStore::from_bytes([0x71u8; 32]));
+        let desk_engine = AetherEngine::open(&desk_dir.path().join("desktop.db"), desk_secrets)
+            .await
+            .unwrap();
+
+        let shutdown = CancellationToken::new();
+        // 203.0.113.1 is TEST-NET-3 and not assigned to any local interface (triggers EADDRNOTAVAIL).
+        let unbindable = SocketAddr::from(([203, 0, 113, 1], 0));
+        let peer_handle = PeerServerHandle::start(desk_engine, unbindable, None, shutdown.clone())
+            .await
+            .expect("peer server must fall back to loopback + iroh when Tailscale IP is offline");
+
+        let expected_nid = peer_handle.iroh_node_id().expect("iroh endpoint must bind");
+        assert_eq!(
+            peer_handle.advertised_url(),
+            format!("iroh://{expected_nid}")
+        );
 
         shutdown.cancel();
     }

@@ -9,6 +9,7 @@
 pub mod client;
 pub mod coordinator;
 pub mod error;
+pub mod iroh_server;
 pub mod peer_protocol;
 pub mod protocol;
 pub mod tls_server;
@@ -16,6 +17,7 @@ pub mod tls_server;
 pub use client::RemoteControlClient;
 pub use coordinator::{SyncCoordinator, SyncReport};
 pub use error::SyncError;
+pub use iroh_server::{load_or_create_iroh_endpoint, serve_iroh_router};
 pub use peer_protocol::{
     compute_pairing_proof, generate_random_secret_b64url, hash_bearer_token, open_json_bundle,
     seal_json_bundle, verify_pairing_proof, DelegatedPairingResponse, PairRequest,

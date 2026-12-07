@@ -48,6 +48,12 @@ pub struct PeerConfigRecord {
     /// Pinned SHA-256 certificate fingerprint (base64url) of the peer TLS server.
     #[serde(default)]
     pub cert_sha256: Option<String>,
+    /// Embedded `iroh` P2P endpoint ID (`EndpointId`) of the paired peer.
+    #[serde(default)]
+    pub iroh_node_id: Option<String>,
+    /// Optional `iroh` home relay URL hint of the paired peer.
+    #[serde(default)]
+    pub iroh_relay_url: Option<String>,
     /// RFC 3339 timestamp of the last successful catalog sync.
     pub last_sync_at: Option<String>,
 }
@@ -484,8 +490,8 @@ impl AetherStore {
             None => None,
         };
         sqlx::query(
-            "INSERT INTO peer_config (id, peer_url, device_id, device_name, encrypted_token, encrypted_transport_key, cert_sha256, last_sync_at)
-             VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO peer_config (id, peer_url, device_id, device_name, encrypted_token, encrypted_transport_key, cert_sha256, iroh_node_id, iroh_relay_url, last_sync_at)
+             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET
                  peer_url = excluded.peer_url,
                  device_id = excluded.device_id,
@@ -493,6 +499,8 @@ impl AetherStore {
                  encrypted_token = excluded.encrypted_token,
                  encrypted_transport_key = COALESCE(excluded.encrypted_transport_key, peer_config.encrypted_transport_key),
                  cert_sha256 = COALESCE(excluded.cert_sha256, peer_config.cert_sha256),
+                 iroh_node_id = COALESCE(excluded.iroh_node_id, peer_config.iroh_node_id),
+                 iroh_relay_url = COALESCE(excluded.iroh_relay_url, peer_config.iroh_relay_url),
                  last_sync_at = excluded.last_sync_at",
         )
         .bind(&cfg.peer_url)
@@ -501,6 +509,8 @@ impl AetherStore {
         .bind(sealed)
         .bind(sealed_tk)
         .bind(&cfg.cert_sha256)
+        .bind(&cfg.iroh_node_id)
+        .bind(&cfg.iroh_relay_url)
         .bind(&cfg.last_sync_at)
         .execute(&self.pool)
         .await?;
@@ -510,7 +520,7 @@ impl AetherStore {
     /// Load the persisted Desktop peer connection, if paired.
     pub async fn load_peer_config(&self) -> Result<Option<PeerConfigRecord>, StoreError> {
         let row = sqlx::query(
-            "SELECT peer_url, device_id, device_name, encrypted_token, encrypted_transport_key, cert_sha256, last_sync_at
+            "SELECT peer_url, device_id, device_name, encrypted_token, encrypted_transport_key, cert_sha256, iroh_node_id, iroh_relay_url, last_sync_at
              FROM peer_config
              WHERE id = 1",
         )
@@ -543,6 +553,8 @@ impl AetherStore {
             device_token,
             transport_key,
             cert_sha256: r.try_get("cert_sha256").ok().flatten(),
+            iroh_node_id: r.try_get("iroh_node_id").ok().flatten(),
+            iroh_relay_url: r.try_get("iroh_relay_url").ok().flatten(),
             last_sync_at: r.try_get("last_sync_at")?,
         }))
     }
@@ -574,12 +586,66 @@ impl AetherStore {
         Ok(())
     }
 
+    /// Load the sealed 32-byte `iroh` node secret key, if initialized.
+    pub async fn load_sealed_iroh_secret_key(&self) -> Result<Option<[u8; 32]>, StoreError> {
+        let row = sqlx::query("SELECT encrypted_key FROM local_node_iroh WHERE id = 1")
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let sealed: Vec<u8> = r.try_get("encrypted_key")?;
+        let plain = open_provider_config(self.wrapping_key(), &sealed)?;
+        let key: [u8; 32] = plain.as_slice().try_into().map_err(|_| {
+            StoreError::CorruptData("sealed iroh secret key must be 32 bytes".into())
+        })?;
+        Ok(Some(key))
+    }
+
+    /// Persist the sealed 32-byte `iroh` node secret key for this device.
+    pub async fn save_sealed_iroh_secret_key(&self, secret: &[u8; 32]) -> Result<(), StoreError> {
+        let sealed = seal_provider_config(self.wrapping_key(), secret)?;
+        sqlx::query(
+            "INSERT INTO local_node_iroh (id, encrypted_key)
+             VALUES (1, ?)
+             ON CONFLICT(id) DO UPDATE SET encrypted_key = excluded.encrypted_key",
+        )
+        .bind(sealed)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Update `last_sync_at` on `peer_config`.
     pub async fn update_peer_last_sync(&self, timestamp: &str) -> Result<(), StoreError> {
         sqlx::query("UPDATE peer_config SET last_sync_at = ? WHERE id = 1")
             .bind(timestamp)
             .execute(&self.pool)
             .await?;
+        Ok(())
+    }
+
+    /// Backfill or refresh `iroh_node_id` / `iroh_relay_url` on `peer_config`.
+    pub async fn update_peer_iroh(
+        &self,
+        iroh_node_id: Option<&str>,
+        iroh_relay_url: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let nid = iroh_node_id.map(str::trim).filter(|s| !s.is_empty());
+        let rurl = iroh_relay_url.map(str::trim).filter(|s| !s.is_empty());
+        if nid.is_none() && rurl.is_none() {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE peer_config
+             SET iroh_node_id = COALESCE(?, iroh_node_id),
+                 iroh_relay_url = COALESCE(?, iroh_relay_url)
+             WHERE id = 1",
+        )
+        .bind(nid)
+        .bind(rurl)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -687,6 +753,10 @@ impl AetherStore {
             .get("cert_sha256")
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_owned());
+        let incoming_iroh_node_id = incoming_val
+            .get("iroh_node_id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_owned());
 
         let sealed = seal_provider_config(self.wrapping_key(), config_json)?;
         let now = now_rfc3339();
@@ -735,6 +805,10 @@ impl AetherStore {
                         .get("cert_sha256")
                         .and_then(|v| v.as_str())
                         .map(str::trim);
+                    let existing_iroh = existing_val
+                        .get("iroh_node_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim);
                     if existing_base != incoming_base_url.as_deref() {
                         return Err(StoreError::Conflict(format!(
                             "peer {caller} cannot redirect RemotePeer base_url for {sync_key}"
@@ -743,6 +817,11 @@ impl AetherStore {
                     if existing_cert.is_some() && existing_cert != incoming_cert_sha.as_deref() {
                         return Err(StoreError::Conflict(format!(
                             "peer {caller} cannot alter pinned TLS certificate for {sync_key}"
+                        )));
+                    }
+                    if existing_iroh.is_some() && existing_iroh != incoming_iroh_node_id.as_deref() {
+                        return Err(StoreError::Conflict(format!(
+                            "peer {caller} cannot alter iroh_node_id for {sync_key}"
                         )));
                     }
                 }
@@ -872,10 +951,13 @@ impl AetherStore {
             sqlx::query("SELECT * FROM chunks ORDER BY file_version_id ASC, chunk_index ASC")
                 .fetch_all(&self.pool)
                 .await?;
-        let shard_rows =
-            sqlx::query("SELECT * FROM shards ORDER BY chunk_id ASC, shard_index ASC")
-                .fetch_all(&self.pool)
-                .await?;
+        let shard_rows = sqlx::query(
+            "SELECT * FROM shards
+             WHERE status != 'pending' AND provider_file_id != 'pending'
+             ORDER BY chunk_id ASC, shard_index ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
 
         let mut shards_by_chunk: HashMap<i64, Vec<SyncShardEntry>> = HashMap::new();
         for r in shard_rows {
@@ -1475,21 +1557,44 @@ impl AetherStore {
                     };
 
                     for shard in &chunk.shards {
+                        if shard.status == "pending" || shard.provider_file_id == "pending" {
+                            continue;
+                        }
                         let Some(&local_provider_id) =
                             provider_sync_to_id.get(&shard.provider_sync_key)
                         else {
                             continue;
                         };
                         let blake3_hash = opt_b64_decode(shard.blake3_hash_b64.as_deref())?;
-                        let existing_shard: Option<i64> = sqlx::query_scalar(
-                            "SELECT id FROM shards WHERE chunk_id = ? AND shard_index = ?",
-                        )
-                        .bind(chunk_id)
-                        .bind(shard.shard_index)
-                        .fetch_optional(&mut *tx)
-                        .await?;
+                        let existing_shard: Option<(i64, String, String, String)> =
+                            sqlx::query_as(
+                                "SELECT id, status, provider_file_id, updated_at
+                                 FROM shards
+                                 WHERE chunk_id = ? AND shard_index = ?",
+                            )
+                            .bind(chunk_id)
+                            .bind(shard.shard_index)
+                            .fetch_optional(&mut *tx)
+                            .await?;
 
-                        if let Some(sid) = existing_shard {
+                        if let Some((sid, cur_status, cur_pfid, cur_updated_at)) = existing_shard {
+                            let existing_is_healthy =
+                                cur_status == "healthy" && cur_pfid != "pending";
+                            let incoming_is_healthy =
+                                shard.status == "healthy" && shard.provider_file_id != "pending";
+                            if existing_is_healthy && !incoming_is_healthy {
+                                continue;
+                            }
+                            let should_update = if !existing_is_healthy && incoming_is_healthy {
+                                true
+                            } else {
+                                shard.updated_at > cur_updated_at
+                                    || (shard.updated_at == cur_updated_at
+                                        && shard.provider_file_id > cur_pfid)
+                            };
+                            if !should_update {
+                                continue;
+                            }
                             sqlx::query(
                                 "UPDATE shards
                                  SET provider_id = ?, provider_file_id = ?, blake3_hash = ?,
@@ -1888,5 +1993,134 @@ mod tests {
         let stats2 = desktop.merge_catalog_snapshot(&snap2).await.unwrap();
         assert_eq!(stats2.tombstones_applied, 1);
         assert!(desktop.get_file_details(reg.file.id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn pending_shard_never_exported_or_overwrites_healthy_shard() {
+        let desktop = AetherStore::open_in_memory(mem_store()).await.unwrap();
+        let android = AetherStore::open_in_memory(mem_store()).await.unwrap();
+
+        let p_desk = desktop
+            .create_provider(ProviderKind::Local, "PC Disk", br#"{"type":"local","root_dir":"/pc"}"#)
+            .await
+            .unwrap();
+        let desk_sync_key = desktop
+            .ensure_provider_sync_keys()
+            .await
+            .unwrap()
+            .get(&p_desk.id)
+            .cloned()
+            .unwrap();
+        android
+            .upsert_synced_provider(
+                &desk_sync_key,
+                ProviderKind::Peer,
+                "PC Disk",
+                br#"{"type":"remote_peer","base_url":"https://100.64.0.2:17443","remote_provider_id":1,"auth_token":"tok"}"#,
+            )
+            .await
+            .unwrap();
+
+        let vol_id = VolumeId::new();
+        desktop
+            .create_volume(CreateVolumeInput {
+                id: vol_id.clone(),
+                name: "Vault".into(),
+                description: "".into(),
+                master_key_fingerprint: "fp1".into(),
+                kdf_salt: "c2FsdA==".into(),
+                crypto_version: CryptoVersion::V3,
+                volume_kind: VolumeKind::Enterprise,
+                target_provider_id: Some(p_desk.id),
+                default_data_shards: 1,
+                default_parity_shards: 0,
+                encrypted_meta: None,
+            })
+            .await
+            .unwrap();
+
+        let reg = desktop
+            .register_file(RegisterFileInput {
+                uuid: FileUuid::new(),
+                volume_id: vol_id.clone(),
+                folder_id: None,
+                name: "video.mp4".into(),
+                size_bytes: 1024,
+                mime_type: "video/mp4".into(),
+                thumbnail_ref: None,
+                fingerprint: None,
+                media_metadata: None,
+                encrypted_meta: None,
+                crypto_version: CryptoVersion::V3,
+                wrapped_dek: Some(vec![7u8; 60]),
+            })
+            .await
+            .unwrap();
+
+        // Allocate an in-flight chunk (`status = 'pending'`, `provider_file_id = 'pending'`).
+        let alloc = desktop
+            .allocate_chunk_and_shards(AllocateChunkInput {
+                file_version_id: reg.version.id,
+                chunk_index: 0,
+                chunk_size: 1024,
+                plain_size: 1024,
+                cipher_size: 1040,
+                data_shards: 1,
+                parity_shards: 0,
+                rs_codec: RsCodec::LeopardSimd,
+                provider_ids: vec![p_desk.id],
+            })
+            .await
+            .unwrap();
+
+        // 1. Export while pending must omit the in-flight pending shard.
+        let mid_snap = desktop.export_catalog_snapshot().await.unwrap();
+        assert_eq!(mid_snap.files.len(), 1);
+        assert!(mid_snap.files[0].versions[0].chunks[0].shards.is_empty());
+
+        // Upload finishes -> shard becomes healthy with real key `10_1_0`.
+        desktop
+            .mark_shard_healthy(alloc.shards[0].id, "10_1_0".into(), Some([0x33; 32]))
+            .await
+            .unwrap();
+        let healthy_snap = desktop.export_catalog_snapshot().await.unwrap();
+        assert_eq!(
+            healthy_snap.files[0].versions[0].chunks[0].shards[0].provider_file_id,
+            "10_1_0"
+        );
+        android.merge_catalog_snapshot(&healthy_snap).await.unwrap();
+
+        // 2. Hand-crafted snapshot containing a stale 'pending' shard with a newer timestamp
+        // must NOT overwrite either store's healthy `10_1_0` shard.
+        let mut poison_snap = healthy_snap.clone();
+        poison_snap.files[0].versions[0].chunks[0].shards[0].provider_file_id = "pending".into();
+        poison_snap.files[0].versions[0].chunks[0].shards[0].status = "pending".into();
+        poison_snap.files[0].versions[0].chunks[0].shards[0].updated_at =
+            "2099-01-01T00:00:00Z".into();
+
+        desktop.merge_catalog_snapshot(&poison_snap).await.unwrap();
+        android.merge_catalog_snapshot(&poison_snap).await.unwrap();
+
+        let desk_details = desktop.get_file_details(reg.file.id).await.unwrap();
+        assert_eq!(
+            desk_details.chunks[0].shards[0].provider_file_id,
+            "10_1_0"
+        );
+        assert_eq!(
+            desk_details.chunks[0].shards[0].status,
+            aether_domain::ShardStatus::Healthy
+        );
+
+        // 3. Merging an older healthy shard must NOT overwrite a newer healthy shard.
+        let mut older_healthy = healthy_snap;
+        older_healthy.files[0].versions[0].chunks[0].shards[0].provider_file_id = "10_1_old".into();
+        older_healthy.files[0].versions[0].chunks[0].shards[0].updated_at =
+            "2000-01-01T00:00:00Z".into();
+        desktop.merge_catalog_snapshot(&older_healthy).await.unwrap();
+        let desk_details2 = desktop.get_file_details(reg.file.id).await.unwrap();
+        assert_eq!(
+            desk_details2.chunks[0].shards[0].provider_file_id,
+            "10_1_0"
+        );
     }
 }

@@ -850,6 +850,8 @@ async fn open_skips_legacy_cleartext_remote_peer_without_bricking_valid_provider
         auth_token: "legacy-token".to_owned(),
         cert_sha256: None,
         wire_key_b64: None,
+        iroh_node_id: None,
+        iroh_relay_url: None,
     };
     assert!(
         engine
