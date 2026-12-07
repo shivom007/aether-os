@@ -7,8 +7,10 @@ import android.content.Intent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material3.*
@@ -535,23 +537,211 @@ fun RecoveryKitDialog(
 }
 
 @Composable
+private fun ProviderDetailCard(
+    displayName: String,
+    kindLabel: String,
+    status: String,
+    latencyMs: Long?,
+    shardSummary: String? = null,
+    issueHighlight: Boolean = false
+) {
+    val palette = LocalAetherPalette.current
+    val (dotColor, statusText) = when (status.lowercase()) {
+        "healthy" -> palette.accent to "Healthy"
+        "unhealthy" -> palette.danger to "Offline"
+        else -> palette.fog to "Unchecked"
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(palette.cornerControl))
+            .background(palette.surfaceWell)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Text(
+            text = displayName,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = palette.text
+        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(text = kindLabel, style = MaterialTheme.typography.bodySmall, color = palette.fog)
+            StatusDot(color = dotColor, label = statusText)
+            if (latencyMs != null) {
+                Text(text = "$latencyMs ms", style = MaterialTheme.typography.bodySmall, color = palette.fog)
+            }
+        }
+        if (!shardSummary.isNullOrBlank()) {
+            Text(
+                text = shardSummary,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (issueHighlight) palette.brass else palette.fog
+            )
+        }
+    }
+}
+
+private fun formatShardSummary(u: com.aetheros.nativebridge.VolumeProviderUsage): Pair<String, Boolean> {
+    val parts = mutableListOf("${u.healthyShards}/${u.totalShards} shards healthy")
+    var issue = false
+    if (u.corruptedShards > 0) {
+        parts.add("${u.corruptedShards} corrupted")
+        issue = true
+    }
+    if (u.missingShards > 0) {
+        parts.add("${u.missingShards} missing")
+        issue = true
+    }
+    if (u.pendingShards > 0) {
+        parts.add("${u.pendingShards} pending")
+    }
+    return parts.joinToString(" • ") to issue
+}
+
+@Composable
 fun VaultHealthDialog(
-    vaultName: String,
+    vault: EngineVolume,
+    providers: List<EngineProvider>,
     health: VolumeHealth?,
     onRepair: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val palette = LocalAetherPalette.current
+    val scrollState = rememberScrollState()
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = palette.surface,
         shape = RoundedCornerShape(palette.cornerCard),
         title = {
-            Text("Vault Redundancy & Health", style = MaterialTheme.typography.titleLarge, color = palette.text)
+            Text("Vault Details & Health", style = MaterialTheme.typography.titleLarge, color = palette.text)
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(vaultName, style = MaterialTheme.typography.titleSmall, color = palette.fog)
+            Column(
+                modifier = Modifier.verticalScroll(scrollState),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    vault.name,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.text
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(vault.kindLabel, style = MaterialTheme.typography.bodySmall, color = palette.fog)
+                    StatusDot(
+                        color = if (vault.unlocked) palette.accent else palette.fog,
+                        label = if (vault.unlocked) "Unlocked" else "Locked"
+                    )
+                }
+                if (vault.description.isNotBlank()) {
+                    Text(vault.description, style = MaterialTheme.typography.bodySmall, color = palette.fog)
+                }
+                Text(
+                    "Vault ID: ${vault.id}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = palette.fog
+                )
+
+                HorizontalDivider(color = palette.divider)
+                Text(
+                    "Storage & providers",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.fog
+                )
+                val topology = if (vault.kind == "single_cloud") {
+                    "Single cloud (1+0) · pinned to target provider"
+                } else {
+                    "Multi-cloud (RS ${vault.dataShards}+${vault.parityShards}) · striped across providers"
+                }
+                Text(topology, style = MaterialTheme.typography.bodySmall, color = palette.text)
+
+                if (vault.kind == "single_cloud") {
+                    val targetId = vault.targetProviderId
+                    if (targetId != null) {
+                        val live = providers.firstOrNull { it.id == targetId }
+                        val usage = health?.providers?.firstOrNull { it.providerId == targetId }
+                        val usageNote = usage?.let { formatShardSummary(it) }
+                        if (live != null) {
+                            ProviderDetailCard(
+                                displayName = live.displayName,
+                                kindLabel = live.kindLabel,
+                                status = live.status,
+                                latencyMs = live.latencyMs,
+                                shardSummary = usageNote?.first ?: if (health != null) "Pinned provider • no chunks stored yet" else null,
+                                issueHighlight = usageNote?.second ?: false
+                            )
+                        } else {
+                            ProviderDetailCard(
+                                displayName = "Provider #$targetId (unlinked or missing)",
+                                kindLabel = usage?.kindLabel ?: "Unknown",
+                                status = usage?.status ?: "unhealthy",
+                                latencyMs = usage?.latencyMs,
+                                shardSummary = usageNote?.first ?: "Provider is not currently linked",
+                                issueHighlight = true
+                            )
+                        }
+                    } else {
+                        Text("No target provider assigned.", style = MaterialTheme.typography.bodySmall, color = palette.fog)
+                    }
+                    val extra = health?.providers?.filter { it.providerId != targetId }.orEmpty()
+                    if (extra.isNotEmpty()) {
+                        Text("Additional shard locations", style = MaterialTheme.typography.labelSmall, color = palette.fog)
+                        extra.forEach { u ->
+                            val live = providers.firstOrNull { it.id == u.providerId }
+                            val note = formatShardSummary(u)
+                            ProviderDetailCard(
+                                displayName = live?.displayName ?: u.displayName,
+                                kindLabel = live?.kindLabel ?: u.kindLabel,
+                                status = live?.status ?: u.status,
+                                latencyMs = live?.latencyMs ?: u.latencyMs,
+                                shardSummary = note.first,
+                                issueHighlight = note.second
+                            )
+                        }
+                    }
+                } else if (health != null) {
+                    if (health.providers.isNotEmpty()) {
+                        health.providers.forEach { u ->
+                            val live = providers.firstOrNull { it.id == u.providerId }
+                            val note = formatShardSummary(u)
+                            ProviderDetailCard(
+                                displayName = live?.displayName ?: u.displayName,
+                                kindLabel = live?.kindLabel ?: u.kindLabel,
+                                status = live?.status ?: u.status,
+                                latencyMs = live?.latencyMs ?: u.latencyMs,
+                                shardSummary = note.first,
+                                issueHighlight = note.second
+                            )
+                        }
+                    } else if (providers.isNotEmpty()) {
+                        Text(
+                            "Active storage pool (${providers.size} connected)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.fog
+                        )
+                        providers.forEach { prov ->
+                            ProviderDetailCard(
+                                displayName = prov.displayName,
+                                kindLabel = prov.kindLabel,
+                                status = prov.status,
+                                latencyMs = prov.latencyMs
+                            )
+                        }
+                    } else {
+                        Text("No providers connected yet.", style = MaterialTheme.typography.bodySmall, color = palette.fog)
+                    }
+                }
+
+                HorizontalDivider(color = palette.divider)
                 if (health == null) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -563,7 +753,6 @@ fun VaultHealthDialog(
                         color = if (ok) palette.accent else palette.brass,
                         label = if (ok) "All chunks meet K redundancy" else "${health.atRiskChunks} chunk(s) below target redundancy"
                     )
-                    HorizontalDivider(color = palette.divider)
                     Text("Total encrypted chunks: ${health.totalChunks}", style = MaterialTheme.typography.bodySmall, color = palette.text)
                     Text("Healthy / Total shards: ${health.healthyShards} / ${health.totalShards}", style = MaterialTheme.typography.bodySmall, color = palette.text)
                     Text("Corrupted: ${health.corruptedShards}   Missing: ${health.missingShards}   Pending: ${health.pendingShards}", style = MaterialTheme.typography.bodySmall, color = palette.fog)

@@ -623,4 +623,94 @@ mod tests {
             assert!(!buf.contains("AETH-SECRET-1234"));
         }
     }
+
+    #[test]
+    fn vault_details_drawer_displays_provider_details() {
+        use aether_domain::{ProviderKind, VolumeHealthSummary, VolumeProviderUsage};
+        use crate::bridge::UiProviderView;
+
+        let (mut state, mut rx) = test_app();
+        let ent_id = VolumeId::new();
+        let std_id = VolumeId::new();
+        let missing_ent_id = VolumeId::new();
+
+        let mut ent = sample_volume(ent_id.clone(), "Single Vault");
+        ent.volume_kind = VolumeKind::Enterprise;
+        ent.target_provider_id = Some(1);
+        ent.default_data_shards = 1;
+        ent.default_parity_shards = 0;
+
+        let std_vol = sample_volume(std_id.clone(), "Shared Vault");
+
+        let mut missing_ent = sample_volume(missing_ent_id.clone(), "Orphan Vault");
+        missing_ent.volume_kind = VolumeKind::Enterprise;
+        missing_ent.target_provider_id = Some(999);
+
+        let _ = state.update(Message::EngineEvent(Box::new(UiEvent::ProvidersLoaded(vec![
+            UiProviderView {
+                id: 1,
+                kind: ProviderKind::Local,
+                display_name: "Local NVMe".into(),
+                status: "healthy".into(),
+                latency_ms: Some(12),
+            },
+            UiProviderView {
+                id: 2,
+                kind: ProviderKind::Gdrive,
+                display_name: "Google Drive".into(),
+                status: "healthy".into(),
+                latency_ms: Some(140),
+            },
+        ]))));
+        let _ = state.update(Message::EngineEvent(Box::new(UiEvent::VolumesLoaded {
+            volumes: vec![ent, std_vol, missing_ent],
+            unlocked_ids: vec![ent_id.clone()],
+        })));
+
+        // Open details triggers LoadVolumeHealth
+        let _ = state.update(Message::OpenVaultDetails(ent_id.clone()));
+        assert_eq!(state.details_vault_id.as_ref(), Some(&ent_id));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            UiCommand::LoadVolumeHealth { volume_id } if volume_id == ent_id
+        ));
+
+        let _ = state.update(Message::EngineEvent(Box::new(UiEvent::VolumeHealthLoaded {
+            volume_id: ent_id.clone(),
+            summary: VolumeHealthSummary {
+                total_chunks: 1,
+                at_risk_chunks: 0,
+                total_shards: 1,
+                healthy_shards: 1,
+                missing_shards: 0,
+                corrupted_shards: 0,
+                pending_shards: 0,
+                providers: vec![VolumeProviderUsage {
+                    provider_id: 1,
+                    display_name: "Local NVMe".into(),
+                    provider_kind: Some(ProviderKind::Local),
+                    provider_status: "healthy".into(),
+                    latency_ms: Some(12),
+                    total_shards: 1,
+                    healthy_shards: 1,
+                    missing_shards: 0,
+                    corrupted_shards: 0,
+                    pending_shards: 0,
+                }],
+            },
+        })));
+        assert!(views::volumes::details_drawer(&state, &ent_id).is_some());
+
+        // Multi-cloud vault renders per-provider breakdown & empty pool safely
+        let _ = state.update(Message::OpenVaultDetails(std_id.clone()));
+        let _ = state.update(Message::EngineEvent(Box::new(UiEvent::VolumeHealthLoaded {
+            volume_id: std_id.clone(),
+            summary: VolumeHealthSummary::default(),
+        })));
+        assert!(views::volumes::details_drawer(&state, &std_id).is_some());
+
+        // Missing provider on Enterprise vault renders cleanly without panicking
+        let _ = state.update(Message::OpenVaultDetails(missing_ent_id.clone()));
+        assert!(views::volumes::details_drawer(&state, &missing_ent_id).is_some());
+    }
 }

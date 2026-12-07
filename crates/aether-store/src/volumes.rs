@@ -1,11 +1,16 @@
 //! Volume repository operations.
 
-use aether_domain::{CryptoVersion, ShardStatus, Volume, VolumeHealthSummary, VolumeId, VolumeKind};
+use std::collections::BTreeMap;
+
+use aether_domain::{
+    CryptoVersion, ShardStatus, Volume, VolumeHealthSummary, VolumeId, VolumeKind,
+    VolumeProviderUsage,
+};
 use sqlx::Row;
 
 use crate::{
-    now_rfc3339, parse_crypto_version, parse_dt, parse_shard_status, parse_volume_kind, to_u16,
-    volume_kind_str, AetherStore, StoreError,
+    now_rfc3339, parse_crypto_version, parse_dt, parse_provider_kind, parse_shard_status,
+    parse_volume_kind, to_u16, to_u32, volume_kind_str, AetherStore, StoreError,
 };
 
 /// Input parameters for creating a new volume.
@@ -209,17 +214,25 @@ impl AetherStore {
         self.get_volume(id).await
     }
 
-    /// Aggregate chunk & shard redundancy health counts for `volume_id`.
+    /// Aggregate chunk & shard redundancy health counts and per-provider usage for `volume_id`.
     pub async fn get_volume_health(
         &self,
         volume_id: &VolumeId,
     ) -> Result<VolumeHealthSummary, StoreError> {
         let chunk_rows = sqlx::query(
-            "SELECT c.id AS chunk_id, c.data_shards, s.status
+            "SELECT c.id AS chunk_id,
+                    c.data_shards,
+                    s.status,
+                    s.provider_id,
+                    up.display_name AS provider_name,
+                    up.provider_kind AS provider_kind,
+                    up.status AS provider_status,
+                    up.ewma_latency_ms AS provider_latency_ms
              FROM chunks c
              JOIN file_versions fv ON fv.id = c.file_version_id
              JOIN files f ON f.id = fv.file_id
              LEFT JOIN shards s ON s.chunk_id = c.id
+             LEFT JOIN user_providers up ON up.id = s.provider_id
              WHERE f.volume_id = ?
              ORDER BY c.id ASC",
         )
@@ -228,6 +241,7 @@ impl AetherStore {
         .await?;
 
         let mut summary = VolumeHealthSummary::default();
+        let mut by_provider: BTreeMap<i64, VolumeProviderUsage> = BTreeMap::new();
         let mut current_chunk_id: Option<i64> = None;
         let mut current_k: usize = 0;
         let mut current_healthy: usize = 0;
@@ -246,7 +260,8 @@ impl AetherStore {
             }
             if let Ok(Some(status_str)) = row.try_get::<Option<String>, _>("status") {
                 summary.total_shards += 1;
-                match parse_shard_status(&status_str)? {
+                let parsed_status = parse_shard_status(&status_str)?;
+                match parsed_status {
                     ShardStatus::Healthy => {
                         summary.healthy_shards += 1;
                         current_healthy += 1;
@@ -255,11 +270,59 @@ impl AetherStore {
                     ShardStatus::Corrupted => summary.corrupted_shards += 1,
                     ShardStatus::Pending => summary.pending_shards += 1,
                 }
+                if let Ok(Some(provider_id)) = row.try_get::<Option<i64>, _>("provider_id") {
+                    let entry = by_provider.entry(provider_id).or_insert_with(|| {
+                        let name_opt: Option<String> =
+                            row.try_get("provider_name").ok().flatten();
+                        let display_name = name_opt
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| format!("Provider #{provider_id}"));
+                        let kind_str: Option<String> =
+                            row.try_get("provider_kind").ok().flatten();
+                        let provider_kind = kind_str.and_then(|s| parse_provider_kind(&s).ok());
+                        let provider_status: String = row
+                            .try_get::<Option<String>, _>("provider_status")
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| "unknown".to_owned());
+                        let latency_ms = row
+                            .try_get::<Option<i64>, _>("provider_latency_ms")
+                            .ok()
+                            .flatten()
+                            .and_then(|v| to_u32(v, "ewma_latency_ms").ok());
+                        VolumeProviderUsage {
+                            provider_id,
+                            display_name,
+                            provider_kind,
+                            provider_status,
+                            latency_ms,
+                            total_shards: 0,
+                            healthy_shards: 0,
+                            missing_shards: 0,
+                            corrupted_shards: 0,
+                            pending_shards: 0,
+                        }
+                    });
+                    entry.total_shards += 1;
+                    match parsed_status {
+                        ShardStatus::Healthy => entry.healthy_shards += 1,
+                        ShardStatus::Missing => entry.missing_shards += 1,
+                        ShardStatus::Corrupted => entry.corrupted_shards += 1,
+                        ShardStatus::Pending => entry.pending_shards += 1,
+                    }
+                }
             }
         }
         if current_chunk_id.is_some() && current_healthy < current_k {
             summary.at_risk_chunks += 1;
         }
+        let mut providers: Vec<VolumeProviderUsage> = by_provider.into_values().collect();
+        providers.sort_by(|a, b| {
+            b.total_shards
+                .cmp(&a.total_shards)
+                .then_with(|| a.provider_id.cmp(&b.provider_id))
+        });
+        summary.providers = providers;
         Ok(summary)
     }
 

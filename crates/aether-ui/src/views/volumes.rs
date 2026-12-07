@@ -1,6 +1,6 @@
 //! Vaults screen: 4-column visual folder cards + More menu + Details drawer + modals.
 
-use aether_domain::{VolumeId, VolumeKind};
+use aether_domain::{ProviderKind, VolumeId, VolumeKind, VolumeProviderUsage};
 use iced::widget::{
     button, checkbox, column, container, horizontal_space, pick_list, row, scrollable, text,
     text_input,
@@ -10,6 +10,7 @@ use iced::{Alignment, Element, Length};
 use crate::icons::{self, Icon};
 use crate::state::{AppState, Message, Route};
 use crate::theme;
+use crate::views::providers::{provider_family_label, provider_icon};
 
 fn kind_label(kind: VolumeKind) -> &'static str {
     match kind {
@@ -121,25 +122,39 @@ pub fn view<'a>(state: &'a AppState, _kind: VolumeKind) -> Element<'a, Message> 
                     }
                 }
 
-                let footer = row![
-                    icons::folder_mini(14.0, unlocked),
-                    column![
-                        theme::ui_semibold(&v.name, 13.0).color(p.text),
-                        theme::status_dot(
-                            if mount_info.is_some() || unlocked {
-                                p.accent
-                            } else {
-                                p.fog
-                            },
-                            status_text,
-                        ),
-                    ]
-                    .spacing(2)
-                    .width(Length::Fill),
+                let mut footer_meta = column![
+                    theme::ui_semibold(&v.name, 13.0).color(p.text),
+                    theme::status_dot(
+                        if mount_info.is_some() || unlocked {
+                            p.accent
+                        } else {
+                            p.fog
+                        },
+                        status_text,
+                    ),
                 ]
-                .width(Length::Fill)
-                .spacing(8)
-                .align_y(Alignment::Center);
+                .spacing(2)
+                .width(Length::Fill);
+
+                if v.volume_kind == VolumeKind::Enterprise {
+                    if let Some(pid) = v.target_provider_id {
+                        let prov_label = state
+                            .providers
+                            .iter()
+                            .find(|pr| pr.id == pid)
+                            .map(|pr| {
+                                format!("{} ({})", pr.display_name, provider_family_label(pr.kind))
+                            })
+                            .unwrap_or_else(|| format!("Provider #{pid} (missing)"));
+                        footer_meta =
+                            footer_meta.push(theme::ui_text(prov_label, 11.5).color(p.fog));
+                    }
+                }
+
+                let footer = row![icons::folder_mini(14.0, unlocked), footer_meta]
+                    .width(Length::Fill)
+                    .spacing(8)
+                    .align_y(Alignment::Center);
 
                 let primary_btn = if unlocked {
                     button(theme::ui_medium("Open", 12.0))
@@ -409,6 +424,86 @@ pub fn view<'a>(state: &'a AppState, _kind: VolumeKind) -> Element<'a, Message> 
     .into()
 }
 
+fn provider_status_dot<'a>(status: &str) -> (iced::Color, &'a str) {
+    let p = theme::palette();
+    match status {
+        "healthy" => (p.accent, "Healthy"),
+        "unhealthy" => (p.danger, "Offline"),
+        _ => (p.fog, "Unchecked"),
+    }
+}
+
+fn format_shard_usage_note(u: &VolumeProviderUsage) -> (String, iced::Color) {
+    let p = theme::palette();
+    let mut parts = vec![format!("{}/{} shards healthy", u.healthy_shards, u.total_shards)];
+    let mut has_issue = false;
+    if u.corrupted_shards > 0 {
+        parts.push(format!("{} corrupted", u.corrupted_shards));
+        has_issue = true;
+    }
+    if u.missing_shards > 0 {
+        parts.push(format!("{} missing", u.missing_shards));
+        has_issue = true;
+    }
+    if u.pending_shards > 0 {
+        parts.push(format!("{} pending", u.pending_shards));
+    }
+    (parts.join(" • "), if has_issue { p.brass } else { p.fog })
+}
+
+fn render_provider_detail_card<'a>(
+    name: String,
+    kind: Option<ProviderKind>,
+    status: &str,
+    latency_ms: Option<u32>,
+    shard_note: Option<(String, iced::Color)>,
+) -> Element<'a, Message> {
+    let p = theme::palette();
+    let (dot_color, status_word) = provider_status_dot(status);
+    let family = kind.map(provider_family_label).unwrap_or("Unknown");
+    let icon = kind.map(provider_icon).unwrap_or(Icon::Cloud);
+
+    let mut meta_row = row![
+        theme::ui_text(family, 11.5).color(p.fog),
+        theme::status_dot(dot_color, status_word),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    if let Some(ms) = latency_ms {
+        meta_row = meta_row.push(theme::ui_text(format!("{ms} ms"), 11.5).color(p.fog));
+    }
+
+    let mut info_col = column![
+        theme::ui_semibold(name, 12.5).color(p.text),
+        meta_row,
+    ]
+    .spacing(2)
+    .width(Length::Fill);
+
+    if let Some((note, note_color)) = shard_note {
+        info_col = info_col.push(theme::ui_text(note, 11.5).color(note_color));
+    }
+
+    container(
+        row![
+            container(icons::icon(icon, 14.0, p.accent_text))
+                .width(28)
+                .height(28)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(iced::alignment::Vertical::Center)
+                .style(theme::icon_badge_style(p.accent)),
+            info_col,
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding(10)
+    .style(theme::card_style)
+    .into()
+}
+
 /// Slide-over Vault Details drawer (the only surface displaying vault IDs).
 pub fn details_drawer<'a>(
     state: &'a AppState,
@@ -418,6 +513,7 @@ pub fn details_drawer<'a>(
     let vol = state.volumes.iter().find(|v| &v.id == volume_id)?;
     let unlocked = state.unlocked_volumes.contains(volume_id);
     let mount_info = state.mounts.get(volume_id);
+    let health = state.vault_health.get(&vol.id);
 
     let mut body = column![
         row![
@@ -468,7 +564,135 @@ pub fn details_drawer<'a>(
         );
     }
 
-    if let Some(health) = state.vault_health.get(&vol.id) {
+    let topology_note = match vol.volume_kind {
+        VolumeKind::Enterprise => "Single cloud (1+0) · pinned to target provider".to_owned(),
+        VolumeKind::Standard => format!(
+            "Multi-cloud (RS {}+{}) · striped across providers",
+            vol.default_data_shards, vol.default_parity_shards
+        ),
+    };
+    let mut storage_col = column![
+        theme::ui_text("Storage & providers", 12.0).color(p.fog),
+        theme::ui_text(topology_note, 12.0).color(p.text),
+    ]
+    .width(Length::Fill)
+    .spacing(6);
+
+    let find_usage = |pid: i64| {
+        health.and_then(|h| h.providers.iter().find(|u| u.provider_id == pid))
+    };
+
+    if vol.volume_kind == VolumeKind::Enterprise {
+        match vol.target_provider_id {
+            Some(pid) => {
+                let usage = find_usage(pid);
+                if let Some(prov) = state.providers.iter().find(|pr| pr.id == pid) {
+                    let note = usage
+                        .map(format_shard_usage_note)
+                        .or_else(|| Some(("Pinned provider • no chunks stored yet".to_owned(), p.fog)));
+                    storage_col = storage_col.push(render_provider_detail_card(
+                        prov.display_name.clone(),
+                        Some(prov.kind),
+                        &prov.status,
+                        prov.latency_ms,
+                        note,
+                    ));
+                } else {
+                    let note = usage
+                        .map(format_shard_usage_note)
+                        .or_else(|| Some(("Provider is not currently linked".to_owned(), p.danger)));
+                    storage_col = storage_col.push(render_provider_detail_card(
+                        format!("Provider #{pid} (unlinked or missing)"),
+                        usage.and_then(|u| u.provider_kind),
+                        usage.map(|u| u.provider_status.as_str()).unwrap_or("unhealthy"),
+                        usage.and_then(|u| u.latency_ms),
+                        note,
+                    ));
+                }
+            }
+            None => {
+                storage_col = storage_col.push(
+                    theme::ui_text("No target provider assigned.", 12.0).color(p.fog),
+                );
+            }
+        }
+
+        if let Some(h) = health {
+            let extra: Vec<&VolumeProviderUsage> = h
+                .providers
+                .iter()
+                .filter(|u| Some(u.provider_id) != vol.target_provider_id)
+                .collect();
+            if !extra.is_empty() {
+                storage_col = storage_col.push(
+                    theme::ui_text("Additional shard locations", 11.5).color(p.fog),
+                );
+                for u in extra {
+                    let live = state.providers.iter().find(|pr| pr.id == u.provider_id);
+                    storage_col = storage_col.push(render_provider_detail_card(
+                        live.map(|pr| pr.display_name.clone())
+                            .unwrap_or_else(|| u.display_name.clone()),
+                        live.map(|pr| pr.kind).or(u.provider_kind),
+                        live.map(|pr| pr.status.as_str())
+                            .unwrap_or(u.provider_status.as_str()),
+                        live.and_then(|pr| pr.latency_ms).or(u.latency_ms),
+                        Some(format_shard_usage_note(u)),
+                    ));
+                }
+            }
+        }
+    } else if let Some(h) = health {
+        if !h.providers.is_empty() {
+            for u in &h.providers {
+                let live = state.providers.iter().find(|pr| pr.id == u.provider_id);
+                storage_col = storage_col.push(render_provider_detail_card(
+                    live.map(|pr| pr.display_name.clone())
+                        .unwrap_or_else(|| u.display_name.clone()),
+                    live.map(|pr| pr.kind).or(u.provider_kind),
+                    live.map(|pr| pr.status.as_str())
+                        .unwrap_or(u.provider_status.as_str()),
+                    live.and_then(|pr| pr.latency_ms).or(u.latency_ms),
+                    Some(format_shard_usage_note(u)),
+                ));
+            }
+        } else if !state.providers.is_empty() {
+            storage_col = storage_col.push(
+                theme::ui_text(
+                    format!("Active storage pool ({} connected)", state.providers.len()),
+                    11.5,
+                )
+                .color(p.fog),
+            );
+            for prov in &state.providers {
+                storage_col = storage_col.push(render_provider_detail_card(
+                    prov.display_name.clone(),
+                    Some(prov.kind),
+                    &prov.status,
+                    prov.latency_ms,
+                    None,
+                ));
+            }
+        } else {
+            storage_col = storage_col.push(
+                theme::ui_text("No providers connected yet.", 12.0).color(p.fog),
+            );
+        }
+    } else {
+        storage_col = storage_col.push(
+            theme::ui_text(
+                format!(
+                    "Loading provider breakdown... ({} connected)",
+                    state.providers.len()
+                ),
+                11.5,
+            )
+            .color(p.fog),
+        );
+    }
+
+    body = body.push(storage_col);
+
+    if let Some(health) = health {
         let healthy_ok = health.at_risk_chunks == 0
             && health.corrupted_shards == 0
             && health.missing_shards == 0;
@@ -568,8 +792,8 @@ pub fn details_drawer<'a>(
     }
 
     Some(
-        container(body)
-            .width(350)
+        container(scrollable(body).height(Length::Shrink))
+            .width(380)
             .padding(20)
             .style(theme::floating_card_style)
             .into(),

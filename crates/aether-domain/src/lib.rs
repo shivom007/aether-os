@@ -381,8 +381,35 @@ pub struct File {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Per-provider shard placement summary for a vault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VolumeProviderUsage {
+    /// Provider row id (`user_providers.id`).
+    pub provider_id: i64,
+    /// Friendly provider display name (or fallback `"Provider #<id>"`).
+    pub display_name: String,
+    /// Provider family (`Local`, `Peer`, `Gdrive`, `S3`, etc.), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_kind: Option<ProviderKind>,
+    /// Last known provider health status (`healthy`, `unhealthy`, `unknown`).
+    pub provider_status: String,
+    /// Last measured EWMA latency in milliseconds, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u32>,
+    /// Total shards stored on this provider for the vault.
+    pub total_shards: usize,
+    /// Healthy shards stored on this provider.
+    pub healthy_shards: usize,
+    /// Missing shards on this provider.
+    pub missing_shards: usize,
+    /// Corrupted shards on this provider.
+    pub corrupted_shards: usize,
+    /// Pending shards on this provider.
+    pub pending_shards: usize,
+}
+
 /// Aggregated chunk & shard health summary for a vault.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolumeHealthSummary {
     /// Total chunks across all files in the vault.
     pub total_chunks: usize,
@@ -398,6 +425,9 @@ pub struct VolumeHealthSummary {
     pub corrupted_shards: usize,
     /// Shards awaiting upload completion or GC.
     pub pending_shards: usize,
+    /// Per-provider breakdown of shards stored for this vault (ordered by shard count desc, then id asc).
+    #[serde(default)]
+    pub providers: Vec<VolumeProviderUsage>,
 }
 
 /// An immutable version of a file's content.

@@ -22,6 +22,18 @@ data class EngineVolume(
         get() = if (kind == "multi_cloud") "Multi-cloud" else "Single cloud"
 }
 
+internal fun providerKindLabel(kind: String?): String = when (kind?.lowercase()) {
+    "gdrive" -> "Google Drive"
+    "dropbox" -> "Dropbox"
+    "s3" -> "Amazon S3 / MinIO"
+    "r2" -> "Cloudflare R2"
+    "b2" -> "Backblaze B2"
+    "azure" -> "Azure Blob"
+    "peer" -> "Peer storage (P2P)"
+    "local" -> "On-device storage"
+    else -> kind ?: "Unknown"
+}
+
 data class EngineProvider(
     val id: Long = 0,
     val kind: String = "local",
@@ -30,16 +42,7 @@ data class EngineProvider(
     @SerializedName("latency_ms") val latencyMs: Long? = null
 ) {
     val kindLabel: String
-        get() = when (kind.lowercase()) {
-            "gdrive" -> "Google Drive"
-            "dropbox" -> "Dropbox"
-            "s3" -> "Amazon S3 / MinIO"
-            "r2" -> "Cloudflare R2"
-            "b2" -> "Backblaze B2"
-            "peer" -> "Peer storage (P2P)"
-            "local" -> "On-device storage"
-            else -> kind
-        }
+        get() = providerKindLabel(kind)
 }
 
 data class EngineFolder(
@@ -171,6 +174,22 @@ data class RecoveryKitResult(
     @SerializedName("volume_name") val volumeName: String = ""
 )
 
+data class VolumeProviderUsage(
+    @SerializedName("provider_id") val providerId: Long = 0,
+    @SerializedName("display_name") val displayName: String = "",
+    val kind: String? = null,
+    val status: String = "unknown",
+    @SerializedName("latency_ms") val latencyMs: Long? = null,
+    @SerializedName("total_shards") val totalShards: Int = 0,
+    @SerializedName("healthy_shards") val healthyShards: Int = 0,
+    @SerializedName("missing_shards") val missingShards: Int = 0,
+    @SerializedName("corrupted_shards") val corruptedShards: Int = 0,
+    @SerializedName("pending_shards") val pendingShards: Int = 0
+) {
+    val kindLabel: String
+        get() = providerKindLabel(kind)
+}
+
 data class VolumeHealth(
     @SerializedName("total_chunks") val totalChunks: Int = 0,
     @SerializedName("at_risk_chunks") val atRiskChunks: Int = 0,
@@ -178,7 +197,8 @@ data class VolumeHealth(
     @SerializedName("healthy_shards") val healthyShards: Int = 0,
     @SerializedName("missing_shards") val missingShards: Int = 0,
     @SerializedName("corrupted_shards") val corruptedShards: Int = 0,
-    @SerializedName("pending_shards") val pendingShards: Int = 0
+    @SerializedName("pending_shards") val pendingShards: Int = 0,
+    val providers: List<VolumeProviderUsage> = emptyList()
 )
 
 data class SafStreamHandle(

@@ -455,6 +455,20 @@ struct RecoveryKitDto {
 }
 
 #[derive(Serialize)]
+struct VolumeProviderUsageDto {
+    provider_id: i64,
+    display_name: String,
+    kind: Option<String>,
+    status: String,
+    latency_ms: Option<u32>,
+    total_shards: usize,
+    healthy_shards: usize,
+    missing_shards: usize,
+    corrupted_shards: usize,
+    pending_shards: usize,
+}
+
+#[derive(Serialize)]
 struct VolumeHealthDto {
     total_chunks: usize,
     at_risk_chunks: usize,
@@ -463,6 +477,7 @@ struct VolumeHealthDto {
     missing_shards: usize,
     corrupted_shards: usize,
     pending_shards: usize,
+    providers: Vec<VolumeProviderUsageDto>,
 }
 
 fn provider_kind_tag(k: ProviderKind) -> &'static str {
@@ -3721,6 +3736,22 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeG
                 .get_volume_health(&vid)
                 .await
                 .map_err(|e| e.to_string())?;
+            let providers = h
+                .providers
+                .into_iter()
+                .map(|p| VolumeProviderUsageDto {
+                    provider_id: p.provider_id,
+                    display_name: p.display_name,
+                    kind: p.provider_kind.map(|k| provider_kind_tag(k).to_owned()),
+                    status: p.provider_status,
+                    latency_ms: p.latency_ms,
+                    total_shards: p.total_shards,
+                    healthy_shards: p.healthy_shards,
+                    missing_shards: p.missing_shards,
+                    corrupted_shards: p.corrupted_shards,
+                    pending_shards: p.pending_shards,
+                })
+                .collect();
             Ok(VolumeHealthDto {
                 total_chunks: h.total_chunks,
                 at_risk_chunks: h.at_risk_chunks,
@@ -3729,6 +3760,7 @@ pub extern "system" fn Java_com_aetheros_nativebridge_AetherNativeBridge_nativeG
                 missing_shards: h.missing_shards,
                 corrupted_shards: h.corrupted_shards,
                 pending_shards: h.pending_shards,
+                providers,
             })
         })
     })();

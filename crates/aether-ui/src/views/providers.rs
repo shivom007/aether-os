@@ -11,7 +11,7 @@ use crate::icons::{self, Icon};
 use crate::state::{AppState, Message};
 use crate::theme;
 
-fn provider_family_label(kind: ProviderKind) -> &'static str {
+pub(crate) fn provider_family_label(kind: ProviderKind) -> &'static str {
     match kind {
         ProviderKind::Local => "Local folder",
         ProviderKind::S3 => "S3 bucket",
@@ -24,7 +24,7 @@ fn provider_family_label(kind: ProviderKind) -> &'static str {
     }
 }
 
-fn provider_icon(kind: ProviderKind) -> Icon {
+pub(crate) fn provider_icon(kind: ProviderKind) -> Icon {
     match kind {
         ProviderKind::Local | ProviderKind::Peer => Icon::HardDrive,
         _ => Icon::Cloud,

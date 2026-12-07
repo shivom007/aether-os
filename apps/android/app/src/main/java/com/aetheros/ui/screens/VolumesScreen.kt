@@ -14,7 +14,7 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Eject
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.HealthAndSafety
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.navigation.NavController
 import com.aetheros.nativebridge.BiometricAuthHelper
+import com.aetheros.nativebridge.EngineProvider
 import com.aetheros.nativebridge.EngineVolume
 import com.aetheros.provider.AetherDocumentsProvider
 import com.aetheros.ui.components.CloudyCard
@@ -159,7 +160,8 @@ fun VolumesScreen(
 
     vaultHealthTarget?.let { (vault, health) ->
         VaultHealthDialog(
-            vaultName = vault.name,
+            vault = vault,
+            providers = providers,
             health = health,
             onRepair = {
                 viewModel.dismissVaultHealth()
@@ -302,8 +304,12 @@ fun VolumesScreen(
             ) {
                 items(filtered, key = { it.id }) { vault ->
                     val isMounted = vault.unlocked && mountedVolumeIds.contains(vault.id)
+                    val targetProvider = vault.targetProviderId?.let { pid ->
+                        providers.firstOrNull { it.id == pid }
+                    }
                     VaultCard(
                         vault = vault,
+                        targetProvider = targetProvider,
                         isMounted = isMounted,
                         onOpen = { navController.navigate("browser/${vault.id}") },
                         onUnlock = {
@@ -345,6 +351,7 @@ fun VolumesScreen(
 @Composable
 private fun VaultCard(
     vault: EngineVolume,
+    targetProvider: EngineProvider?,
     isMounted: Boolean,
     onOpen: () -> Unit,
     onUnlock: () -> Unit,
@@ -410,6 +417,20 @@ private fun VaultCard(
                             text = "Mounted",
                             style = MaterialTheme.typography.labelSmall,
                             color = palette.accentText
+                        )
+                    }
+                }
+                if (vault.kind == "single_cloud") {
+                    val providerLine = when {
+                        targetProvider != null -> "${targetProvider.displayName} (${targetProvider.kindLabel})"
+                        vault.targetProviderId != null -> "Provider #${vault.targetProviderId} (missing)"
+                        else -> null
+                    }
+                    if (!providerLine.isNullOrBlank()) {
+                        Text(
+                            text = providerLine,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.fog
                         )
                     }
                 }
@@ -485,8 +506,8 @@ private fun VaultCard(
                         )
                     }
                     DropdownMenuItem(
-                        text = { Text("Vault health") },
-                        leadingIcon = { Icon(Icons.Default.HealthAndSafety, contentDescription = null) },
+                        text = { Text("Vault details") },
+                        leadingIcon = { Icon(Icons.Default.Info, contentDescription = null) },
                         onClick = {
                             menuOpen = false
                             onInspectHealth()

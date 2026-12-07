@@ -6,6 +6,7 @@ import com.aetheros.nativebridge.DesktopStatus
 import com.aetheros.nativebridge.EngineProvider
 import com.aetheros.nativebridge.EngineVolume
 import com.aetheros.nativebridge.SafWriteHandle
+import com.aetheros.nativebridge.VolumeHealth
 import com.aetheros.ui.screens.calculateImageSampleSize
 import com.aetheros.ui.theme.AetherPalette
 import com.aetheros.ui.theme.AppearanceSettings
@@ -94,5 +95,25 @@ class AetherCoreUnitTest {
         assertEquals(2, calculateImageSampleSize(4000, 3000, 2560))
         assertEquals(4, calculateImageSampleSize(8000, 6000, 2560))
         assertEquals(1, calculateImageSampleSize(0, 0, 2560))
+    }
+
+    @Test
+    fun parsesVolumeHealthWithProviderUsageBreakdown() {
+        val json = """
+            {"ok":true,"data":{
+                "total_chunks":2,"at_risk_chunks":0,"total_shards":4,"healthy_shards":4,
+                "missing_shards":0,"corrupted_shards":0,"pending_shards":0,
+                "providers":[
+                    {"provider_id":1,"display_name":"Windows NVMe","kind":"peer","status":"healthy","latency_ms":18,"total_shards":2,"healthy_shards":2,"missing_shards":0,"corrupted_shards":0,"pending_shards":0},
+                    {"provider_id":2,"display_name":"Google Drive","kind":"gdrive","status":"healthy","latency_ms":210,"total_shards":2,"healthy_shards":2,"missing_shards":0,"corrupted_shards":0,"pending_shards":0}
+                ]
+            }}
+        """.trimIndent()
+        val health = AetherEngineJson.parseResult<VolumeHealth>(json).getOrThrow()
+        assertEquals(2, health.providers.size)
+        assertEquals("Windows NVMe", health.providers[0].displayName)
+        assertEquals("Peer storage (P2P)", health.providers[0].kindLabel)
+        assertEquals(18L, health.providers[0].latencyMs)
+        assertEquals("Google Drive", health.providers[1].kindLabel)
     }
 }

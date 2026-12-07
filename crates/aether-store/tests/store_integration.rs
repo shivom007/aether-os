@@ -365,4 +365,8 @@ async fn delete_provider_clears_volume_and_shard_foreign_keys() {
 
     let shared_health = store.get_volume_health(&shared_vol.id).await.unwrap();
     assert_eq!(shared_health.healthy_shards, 1);
+    assert_eq!(shared_health.providers.len(), 1);
+    assert_eq!(shared_health.providers[0].provider_id, p_backup.id);
+    assert_eq!(shared_health.providers[0].display_name, "Local Backup");
+    assert_eq!(shared_health.providers[0].healthy_shards, 1);
 }
