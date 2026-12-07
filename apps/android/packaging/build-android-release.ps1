@@ -16,7 +16,7 @@ if (-not $env:NDK_HOME) {
 
 Push-Location $androidDir
 try {
-    & .\gradlew.bat :app:testDebugUnitTest :app:assembleRelease --no-daemon
+    & .\gradlew.bat :app:testDebugUnitTest :app:assembleRelease
     if ($LASTEXITCODE -ne 0) { throw "Gradle Android release build failed with exit code $LASTEXITCODE" }
 } finally {
     Pop-Location

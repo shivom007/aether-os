@@ -11,15 +11,17 @@ plugins {
 abstract class BuildRustJniTask : Exec() {
     @get:Internal
     abstract val ndkDir: DirectoryProperty
-    
+
     @get:Internal
     abstract val envNdkHome: Property<String>
+
+    @get:Input
+    abstract val targetAbis: ListProperty<String>
 
     init {
         val cargoCommand = if (Os.isFamily(Os.FAMILY_WINDOWS)) "cargo.exe" else "cargo"
         description = "Builds the Rust JNI library for supported architectures."
         executable(cargoCommand)
-        args("ndk", "-t", "arm64-v8a", "-t", "x86_64", "-o", "../jniLibs", "build", "--release")
     }
 
     override fun exec() {
@@ -29,9 +31,22 @@ abstract class BuildRustJniTask : Exec() {
         } else {
             throw GradleException("NDK not found. Install NDK 30.0.14904198 or set NDK_HOME.")
         }
+        val abis = targetAbis.get()
+        args(buildList {
+            add("ndk")
+            abis.forEach { abi ->
+                add("-t")
+                add(abi)
+            }
+            addAll(listOf("-o", "../jniLibs", "build", "--release"))
+        })
         super.exec()
     }
 }
+
+val resolvedAbisProvider = providers.gradleProperty("aetherAbis")
+    .map { prop -> prop.split(",").map { it.trim() }.filter { it.isNotEmpty() } }
+    .orElse(listOf("arm64-v8a", "x86_64"))
 
 android {
     namespace = "com.aetheros"
@@ -45,7 +60,7 @@ android {
         versionCode = 1
         versionName = "1.0"
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += resolvedAbisProvider.get()
         }
     }
 
@@ -93,13 +108,10 @@ val buildRustJni = tasks.register<BuildRustJniTask>("buildRustJni") {
     workingDir(rustDir)
     inputs.dir(rustDir)
     outputs.dir(layout.projectDirectory.dir("src/main/jniLibs"))
-    
+
     ndkDir.set(androidComponents.sdkComponents.ndkDirectory)
     envNdkHome.set(providers.environmentVariable("NDK_HOME"))
-}
-
-tasks.matching { it.name.startsWith("javaPreCompile") }.configureEach {
-    dependsOn(buildRustJni)
+    targetAbis.set(resolvedAbisProvider)
 }
 
 tasks.matching { it.name.contains("merge", ignoreCase = true) && it.name.contains("JniLibFolders", ignoreCase = true) }.configureEach {

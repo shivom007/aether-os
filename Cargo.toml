@@ -122,7 +122,7 @@ expect_used = "warn"
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
 strip = "symbols"
 
 [profile.bench]
